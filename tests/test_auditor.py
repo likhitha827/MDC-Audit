@@ -46,3 +46,36 @@ def test_gender_imbalance_warning() -> None:
     )
     meta = audit_metadata(df)
     assert any("Gender imbalance" in w for w in meta.warnings)
+
+
+def test_custom_gender_imbalance_threshold() -> None:
+    df = pd.DataFrame(
+        {
+            "gender": ["male_masculine"] * 6 + ["female_feminine"] * 4,
+        }
+    )
+    default_result = audit_metadata(df)
+    custom_result = audit_metadata(df, gender_imbalance_threshold=0.65)
+
+    assert not any("Gender imbalance" in warning for warning in default_result.warnings)
+    assert any("Gender imbalance" in warning for warning in custom_result.warnings)
+
+
+def test_custom_audio_warning_thresholds(tmp_path: Path) -> None:
+    import numpy as np
+    import soundfile as sf
+
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    samples = np.array([0.0, 0.20, 0.50, 0.80, 0.995, 0.10], dtype=np.float32)
+    sf.write(clips_dir / "threshold.wav", samples, 8000)
+
+    result = audit_audio_directory(
+        clips_dir,
+        clip_threshold=0.90,
+        silence_warn_ratio=0.20,
+    )
+
+    assert result.clipped_files == 1
+    assert result.high_silence_files == 1
+    assert any(">= 0.90" in warning for warning in result.warnings)
