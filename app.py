@@ -214,3 +214,109 @@ with tab_report:
         file_name="mdc_audit_report.csv",
         mime="text/csv",
     )
+
+# --- Clip Amplitude Waveform Visualizer (Issue #16) ---
+def _load_wav_amplitude(wav_path: str, max_points: int = 4000):
+    import wave
+    import numpy as np
+
+    with wave.open(wav_path, "rb") as wf:
+        sample_rate = wf.getframerate()
+        n_channels = wf.getnchannels()
+        sample_width = wf.getsampwidth()
+        n_frames = wf.getnframes()
+        raw = wf.readframes(n_frames)
+
+    if sample_width == 1:
+        data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sample_width == 2:
+        data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sample_width == 4:
+        data = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"Unsupported sample width: {sample_width} bytes")
+
+    if n_channels > 1:
+        data = data.reshape(-1, n_channels).mean(axis=1)
+
+    if len(data) == 0:
+        return np.array([]), np.array([])
+
+    times = np.arange(len(data), dtype=np.float32) / float(sample_rate)
+    if len(data) > max_points:
+        step = max(1, len(data) // max_points)
+        data = data[::step]
+        times = times[::step]
+
+    return times, data
+
+
+def render_waveform_visualizer(audio_dir_path: str | None = None):
+    from pathlib import Path
+    import plotly.graph_objects as go
+    import streamlit as st
+
+    st.divider()
+    st.subheader("Clip Waveform Visualizer")
+
+    if not audio_dir_path:
+        audio_dir_path = st.text_input(
+            "Audio Directory Path (for waveform inspection)",
+            value="",
+            key="wf_audio_dir_input",
+        ).strip()
+
+    if not audio_dir_path:
+        st.info("Provide an audio directory path to inspect clip amplitude waveforms.")
+        return
+
+    audio_dir = Path(audio_dir_path)
+    if not audio_dir.is_dir():
+        st.warning(f"Audio directory not found: {audio_dir_path}")
+        return
+
+    wav_files = sorted(str(p) for p in audio_dir.rglob("*.wav"))
+    if not wav_files:
+        st.info("No .wav clips found in the specified directory.")
+        return
+
+    selected_clip = st.selectbox(
+        "Select a scanned audio clip",
+        options=wav_files,
+        format_func=lambda p: str(Path(p).relative_to(audio_dir)),
+        key="wf_selected_clip",
+    )
+
+    try:
+        times, amplitude = _load_wav_amplitude(selected_clip)
+    except Exception as exc:
+        st.warning(f"Could not read audio clip: {exc}")
+        return
+
+    if len(amplitude) == 0:
+        st.info("Selected audio clip contains no samples.")
+        return
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=times,
+            y=amplitude,
+            mode="lines",
+            name="Amplitude",
+            line=dict(width=1),
+        )
+    )
+    fig.add_hline(y=0.99, line_dash="dash", line_color="red", annotation_text="+0.99 Clip")
+    fig.add_hline(y=-0.99, line_dash="dash", line_color="red", annotation_text="-0.99 Clip")
+    fig.update_layout(
+        title=f"Waveform: {Path(selected_clip).name}",
+        xaxis_title="Time (seconds)",
+        yaxis_title="Normalized Amplitude",
+        yaxis_range=[-1.1, 1.1],
+        margin=dict(l=40, r=20, t=50, b=40),
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+
+render_waveform_visualizer()
