@@ -10,6 +10,7 @@ import soundfile as sf
 
 from mdc_audit.auditor import (
     SPONTANEOUS_SPEECH_COLUMNS,
+    _license_info,
     adapt_metadata,
     audit_audio_directory,
     audit_audio_file,
@@ -252,7 +253,8 @@ def test_html_report_handles_missing_sections() -> None:
 
     assert "No metadata was provided for this audit." in report
     assert "No audio was scanned for this audit." in report
-    assert "No major quality or balance warnings detected." in report
+    assert "License Status: unverified" in report
+    assert "Unverified dataset license" in report
 
 
 def test_spontaneous_speech_adapter_maps_actual_schema(tmp_path: Path) -> None:
@@ -444,3 +446,69 @@ def test_audio_warning_thresholds_are_configurable(tmp_path: Path) -> None:
     assert strict_clip.clipped_files == 0
     assert any(">= 0.90" in warning for warning in custom.warnings)
     assert any(">= 15% silence" in warning for warning in custom.warnings)
+
+def test_license_info_cc0():
+    info = _license_info("CC0-1.0")
+
+    assert info["license_id"] == "CC0-1.0"
+    assert info["license_status"] == "recognized"
+    assert "No attribution is required" in info["license_notice"]
+
+
+def test_license_info_cc_by():
+    info = _license_info("CC-BY-4.0")
+
+    assert info["license_status"] == "recognized"
+    assert "Attribution is required" in info["license_notice"]
+
+
+def test_license_info_cc_by_sa():
+    info = _license_info("CC-BY-SA-4.0")
+
+    assert info["license_status"] == "recognized"
+    assert "same or a compatible license" in info["license_notice"]
+
+
+def test_license_info_unknown():
+    info = _license_info("CUSTOM-LICENSE")
+
+    assert info["license_id"] == "CUSTOM-LICENSE"
+    assert info["license_status"] == "unverified"
+    assert "Check the original" in info["license_notice"]
+
+
+def test_license_info_with_description():
+    info = _license_info("CC-BY-4.0 (verify on MDC)")
+
+    assert info["license_id"] == "CC-BY-4.0"
+    assert info["license_status"] == "recognized"
+
+def test_license_guidance_appears_in_all_report_formats() -> None:
+    license_name = "CC-BY-SA-4.0"
+
+    markdown = generate_markdown_report(
+        "Test Dataset", license_name=license_name
+    )
+    html_report = generate_html_report(
+        "Test Dataset", license_name=license_name
+    )
+    json_report = json.loads(
+        generate_json_report("Test Dataset", license_name=license_name)
+    )
+    csv_rows = list(
+        csv.DictReader(
+            generate_csv_report("Test Dataset", license_name=license_name).splitlines()
+        )
+    )
+
+    assert "License Status:** recognized" in markdown
+    assert "same or a compatible license" in markdown
+    assert "License Status: recognized" in html_report
+    assert "same or a compatible license" in html_report
+
+    assert json_report["license_status"] == "recognized"
+    assert "same or a compatible license" in json_report["license_notice"]
+
+    csv_data = {row["metric"]: row["value"] for row in csv_rows}
+    assert csv_data["license_status"] == "recognized"
+    assert "same or a compatible license" in csv_data["license_notice"]

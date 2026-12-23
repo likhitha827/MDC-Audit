@@ -44,6 +44,62 @@ SPONTANEOUS_SPEECH_FIELD_MAP = {
     "audio_file": "path",
     "transcription": "sentence",
 }
+_LICENSE_RULES = {
+    "CC0-1.0": {
+        "notice": (
+            "No attribution is required under CC0. "
+            "Crediting the original creator and source is appreciated."
+        ),
+    },
+    "CC-BY-4.0": {
+        "notice": (
+            "Attribution is required. Credit the creator, provide the source "
+            "and license information, link to the license, and indicate "
+            "whether changes were made."
+        ),
+    },
+    "CC-BY-SA-4.0": {
+        "notice": (
+            "Attribution is required. Credit the creator, provide the source "
+            "and license information, link to the license, and indicate "
+            "whether changes were made. Adaptations must be shared under "
+            "the same or a compatible license."
+        ),
+    },
+}
+
+
+def _license_info(license_name: str) -> dict[str, str]:
+    """Return deterministic attribution guidance for a known license."""
+    normalized = license_name.strip().upper()
+
+    # Accept an exact identifier or an identifier followed by a description.
+    license_id = next(
+        (
+            identifier
+            for identifier in _LICENSE_RULES
+            if normalized == identifier
+            or normalized.startswith(f"{identifier} (")
+        ),
+        None,
+    )
+
+    if license_id is None:
+        return {
+            "license_id": normalized,
+            "license_status": "unverified",
+            "license_notice": (
+                "License not recognized or verified. Check the original "
+                "Mozilla Data Collective dataset terms before using, "
+                "redistributing, or publishing derivatives."
+            ),
+        }
+
+    return {
+        "license_id": license_id,
+        "license_status": "recognized",
+        "license_notice": _LICENSE_RULES[license_id]["notice"],
+    }
 
 
 @dataclass
@@ -424,10 +480,14 @@ def generate_markdown_report(
     license_name: str = "Verify on Mozilla Data Collective",
 ) -> str:
     """Render a clean Markdown audit report suitable for GitHub or dataset cards."""
+    report = _report_data(dataset_name, meta, audio, license_name)
+
     lines: list[str] = [
         f"# MDC Dataset Audit Report: {dataset_name}",
         "",
         f"**Dataset License:** `{license_name}`",
+        f"**License Status:** {report['license_status']}",
+        f"**Attribution Notice:** {report['license_notice']}",
         "",
     ]
 
@@ -469,11 +529,7 @@ def generate_markdown_report(
             ]
         )
 
-    all_warnings: list[str] = []
-    if meta:
-        all_warnings.extend(meta.warnings)
-    if audio:
-        all_warnings.extend(audio.warnings)
+    all_warnings = report["warnings"]
 
     lines.append("## 3. Warnings & Action Items")
     if all_warnings:
@@ -504,14 +560,23 @@ def _report_data(
         warnings.extend(meta.warnings)
     if audio is not None:
         warnings.extend(audio.warnings)
+
+    license_info = _license_info(license_name)
+
+    if license_info["license_status"] == "unverified":
+        warnings.append(
+            f"Unverified dataset license: '{license_name}'. "
+            "Verify the license and its terms on Mozilla Data Collective."
+        )
+
     return {
         "dataset_name": dataset_name,
         "license": license_name,
+        **license_info,
         "metadata": asdict(meta) if meta is not None else None,
         "audio": asdict(audio) if audio is not None else None,
         "warnings": warnings,
     }
-
 
 def generate_json_report(
     dataset_name: str,
@@ -535,11 +600,13 @@ def generate_csv_report(
 ) -> str:
     """Render an audit as a normalized two-column metric/value CSV."""
     report = _report_data(dataset_name, meta, audio, license_name)
-    rows: list[tuple[str, str, str]] = [
+    rows = [
         ("dataset", "name", dataset_name),
         ("dataset", "license", license_name),
+        ("dataset", "license_id", report["license_id"]),
+        ("dataset", "license_status", report["license_status"]),
+        ("dataset", "license_notice", report["license_notice"]),
     ]
-
     def add_values(section: str, values: dict[str, Any]) -> None:
         for key, value in values.items():
             if isinstance(value, (dict, list)):
@@ -714,6 +781,8 @@ def generate_html_report(
         "<h1>MDC Dataset Audit Report</h1>",
         f'<p class="dataset-name">{safe_name}</p>',
         f'<p class="license">Dataset License: <code>{_html_escape(license_name)}</code></p>',
+        f'<p>License Status: {_html_escape(data["license_status"])}</p>',
+        f'<p>Attribution Notice: {_html_escape(data["license_notice"])}</p>',
         "</header>",
     ]
 
