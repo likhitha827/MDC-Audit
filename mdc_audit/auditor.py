@@ -14,6 +14,8 @@ import numpy as np
 import pandas as pd
 import soundfile as sf
 
+from mdc_audit import spectrum
+
 SUPPORTED_AUDIO_EXTENSIONS = {".wav", ".flac", ".ogg", ".mp3"}
 
 # Column mapping for Mozilla Data Collective Spontaneous Speech metadata.
@@ -148,6 +150,8 @@ class AudioAuditResult:
     file_metrics: list[AudioFileMetrics] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     noisy_files: int = 0
+    missing_on_disk_clips: int = 0
+    orphan_audio_files: int = 0
 
 
 def adapt_metadata(df: pd.DataFrame) -> pd.DataFrame:
@@ -221,6 +225,20 @@ def audit_metadata(
     speaker_series = _column_series(df, "client_id")
     if speaker_series is not None:
         unique_speakers = int(speaker_series.nunique(dropna=True))
+    # Flag speaker dominance
+    if speaker_series is not None and total_clips > 0:
+        speaker_counts = speaker_series.dropna().astype(str).value_counts()
+
+        if not speaker_counts.empty:
+            top_speaker = speaker_counts.idxmax()
+            top_count = int(speaker_counts.max())
+            ratio = top_count / total_clips
+
+            if ratio > 0.30:
+                warnings.append(
+                    f"Speaker dominance: '{top_speaker}' accounts for "
+                    f"{ratio:.0%} of all clips."
+                )
 
     key_columns = ["path", "sentence", "gender", "age", "accents", "accent"]
     missing_values = {}
@@ -240,6 +258,10 @@ def audit_metadata(
         word_counts = sentence_series.dropna().astype(str).str.split().str.len()
         if not word_counts.empty:
             avg_sentence_words = round(float(word_counts.mean()), 2)
+    if sentence_series is not None:
+        duplicate_count = int(sentence_series.dropna().astype(str).duplicated().sum())
+        if duplicate_count > 0:
+            warnings.append(f"Duplicate sentences: {duplicate_count} duplicate sentence entries found.")
 
     # Flag obvious demographic imbalances
     if gender_dist and total_clips > 0:
@@ -380,9 +402,10 @@ def audit_audio_directory(
 ) -> AudioAuditResult:
     """Scan audio files in a directory and aggregate quality metrics."""
     directory = Path(audio_dir)
-    audio_files = sorted(
+    all_audio_files = sorted(
         p for p in directory.rglob("*") if p.is_file() and p.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS
-    )[:max_files]
+    )
+    audio_files = all_audio_files[:max_files]
 
     sentence_by_path: dict[str, str] = {}
     adapted = adapt_metadata(metadata) if metadata is not None else None
@@ -391,6 +414,19 @@ def audit_audio_directory(
         sentences = _column_series(adapted, "sentence")
     else:
         paths = sentences = None
+
+    metadata_paths: set[str] = set()
+
+    if paths is not None:
+        for raw_path in paths:
+            if pd.isna(raw_path):
+                continue
+
+            metadata_path = str(raw_path).replace("\\", "/").strip()
+
+            if metadata_path:
+                metadata_paths.add(metadata_path)
+
     if paths is not None and sentences is not None:
         for raw_path, raw_sentence in zip(paths, sentences):
             if pd.isna(raw_path) or pd.isna(raw_sentence):
@@ -400,9 +436,33 @@ def audit_audio_directory(
             sentence_by_path[metadata_path] = sentence
             sentence_by_path[Path(metadata_path).name] = sentence
 
+    audio_paths = {
+        file_path.relative_to(directory).as_posix()
+        for file_path in all_audio_files
+        }
+
+    missing_paths = set()
+    orphan_paths = set()
+
+    if paths is not None:
+        missing_paths = metadata_paths - audio_paths
+        orphan_paths = audio_paths - metadata_paths
+
+    missing_on_disk_clips = len(missing_paths)
+    orphan_audio_files = len(orphan_paths)
+
     metrics: list[AudioFileMetrics] = []
     sample_rates: dict[int, int] = {}
     warnings: list[str] = []
+    if missing_on_disk_clips > 0:
+        warnings.append(
+            f"{missing_on_disk_clips} metadata-referenced clip(s) are missing on disk."
+        )
+
+    if orphan_audio_files > 0:
+         warnings.append(
+             f"{orphan_audio_files} audio file(s) are not referenced in metadata."
+        )
 
     for file_path in audio_files:
         try:
@@ -470,6 +530,8 @@ def audit_audio_directory(
         file_metrics=metrics,
         warnings=warnings,
         noisy_files=noisy_files,
+        missing_on_disk_clips=missing_on_disk_clips,
+        orphan_audio_files=orphan_audio_files,
     )
 
 
@@ -516,6 +578,8 @@ def generate_markdown_report(
             [
                 "## 2. Audio Health",
                 f"- **Files Scanned:** {audio.files_scanned}",
+                f"- **Missing-on-Disk Clips:** {audio.missing_on_disk_clips}",
+                f"- **Orphan Audio Files:** {audio.orphan_audio_files}",
                 f"- **Total Duration:** {audio.total_duration_sec}s (avg {audio.avg_duration_sec}s/clip)",
                 f"- **Sample Rates (Hz):** {audio.sample_rates}",
                 f"- **Clipped Files:** {audio.clipped_files}",
@@ -826,6 +890,8 @@ def generate_html_report(
             + _html_metric_rows(
                 [
                     ("Files Scanned", audio.files_scanned),
+                    ("Missing-on-Disk Clips", audio.missing_on_disk_clips),
+                    ("Orphan Audio Files", audio.orphan_audio_files),
                     ("Total Duration (s)", audio.total_duration_sec),
                     ("Avg. Duration (s/clip)", audio.avg_duration_sec),
                     ("Sample Rates", sample_rates),
@@ -996,3 +1062,37 @@ def generate_batch_csv_report(result: BatchAuditResult) -> str:
     for item in result.languages:
         writer.writerow(_batch_row(item))
     return output.getvalue()
+
+
+# --- Spectrogram & frequency-cutoff inspector (Issue #50) ---
+# The implementation lives in mdc_audit.spectrum; it is exposed here through thin
+# wrappers so the helpers can be imported from mdc_audit.auditor as requested.
+
+
+def compute_log_spectrogram(
+    audio: np.ndarray,
+    sample_rate: int,
+    n_fft: int = 2048,
+    hop_length: int | None = None,
+    top_db: float = 80.0,
+) -> spectrum.SpectrogramData:
+    """Compute a log-magnitude STFT spectrogram (dB relative to the peak) with librosa."""
+    return spectrum.compute_log_spectrogram(
+        audio, sample_rate, n_fft=n_fft, hop_length=hop_length, top_db=top_db
+    )
+
+
+def estimate_frequency_cutoff(
+    spectrogram: spectrum.SpectrogramData,
+) -> spectrum.CutoffEstimate:
+    """Estimate a sharp high-frequency rolloff and flag low-bandwidth (upsampled) audio."""
+    return spectrum.estimate_frequency_cutoff(spectrogram)
+
+
+def inspect_audio_clip(
+    file_path: str | Path,
+    max_seconds: float = 30.0,
+    n_fft: int = 2048,
+) -> spectrum.ClipInspection:
+    """Inspect one clip's spectrogram and frequency cutoff; bad files return an error status."""
+    return spectrum.inspect_audio_clip(file_path, max_seconds=max_seconds, n_fft=n_fft)

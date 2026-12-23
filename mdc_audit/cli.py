@@ -93,6 +93,21 @@ def run(
             help="Report format: markdown, json, csv, or html (defaults to --output extension, else markdown).",
         ),
     ] = None,
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict",
+            help="Exit with code 1 if any metadata or audio warnings are triggered.",
+        ),
+    ] = False,
+    quiet: Annotated[
+        bool,
+        typer.Option(
+            "--quiet",
+            "-q",
+            help="Suppress stdout when writing --output to a file.",
+        ),
+    ] = False,
 ) -> None:
     """Audit metadata and/or an audio directory and print a report."""
     if metadata is None and audio_dir is None:
@@ -154,9 +169,16 @@ def run(
 
     if output:
         output.write_text(report, encoding="utf-8", newline="" if report_format == "csv" else None)
-        typer.echo(f"Report written to {output}")
-    else:
+        if not quiet:
+            typer.echo(f"Report written to {output}")
+    elif not quiet:
         typer.echo(report)
+
+    has_warnings = bool(
+        (meta_result and meta_result.warnings) or (audio_result and audio_result.warnings)
+    )
+    if strict and has_warnings:
+        raise typer.Exit(code=1)
 
 
 @app.command()

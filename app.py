@@ -5,10 +5,14 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
+import soundfile as sf
 import streamlit as st
 
+from mdc_audit.audio_preview import list_flagged_wav_clips, read_wav_preview
 from mdc_audit.auditor import (
     adapt_metadata,
     audit_audio_directory,
@@ -20,6 +24,13 @@ from mdc_audit.auditor import (
     load_metadata_tsv,
 )
 from mdc_audit.sample_data import create_sample_dataset
+from mdc_audit.spectrum import (
+    SUPPORTED_INSPECTION_EXTENSIONS,
+    build_spectrogram_figure,
+    describe_cutoff,
+    inspect_audio_clip,
+    list_audio_clips,
+)
 
 st.set_page_config(
     page_title="MDC Dataset Quality & Bias Auditor",
@@ -142,6 +153,135 @@ if all_warnings:
 else:
     st.success("✅ No major demographic or audio quality warnings detected.")
 
+# --- Spectrogram & Frequency-Cutoff Inspector (Issue #50) ---
+@st.cache_data(show_spinner=False)
+def _cached_inspection(path_str: str, size: int, mtime_ns: int, max_seconds: float):
+    # size and mtime_ns only invalidate the cache when the file changes.
+    return inspect_audio_clip(path_str, max_seconds=max_seconds)
+
+
+def _inspect_path(path: Path, max_seconds: float):
+    try:
+        stat = path.stat()
+    except OSError:
+        return inspect_audio_clip(path, max_seconds=max_seconds)
+    return _cached_inspection(str(path), stat.st_size, stat.st_mtime_ns, max_seconds)
+
+
+def _cutoff_row(relative_name: str, inspection) -> dict:
+    cutoff = inspection.cutoff
+    return {
+        "clip": relative_name,
+        "status": inspection.status,
+        "sample_rate": inspection.sample_rate,
+        "nyquist_hz": round(cutoff.nyquist_hz, 1) if cutoff else None,
+        "cutoff_hz": cutoff.cutoff_hz if cutoff else None,
+        "cutoff_ratio": cutoff.cutoff_ratio if cutoff else None,
+        "low_bandwidth": bool(cutoff.is_low_bandwidth) if cutoff else False,
+        "likely_source_rate": cutoff.likely_source_sample_rate if cutoff else None,
+    }
+
+
+def render_spectrogram_inspector(audio_dir: Path | None) -> None:
+    """Spectrogram heatmap and frequency-cutoff checks inside the Audio Health tab."""
+    st.divider()
+    st.subheader("Spectrogram & Frequency-Cutoff Inspector")
+    st.caption(
+        "Log-magnitude STFT spectrograms reveal upsampled low-bandwidth audio "
+        "(for example 8 kHz phone audio saved as 48 kHz) that looks valid by sample rate alone."
+    )
+
+    clips: list[Path] = list_audio_clips(audio_dir, limit=max_audio_files) if audio_dir else []
+    uploaded_clip = st.file_uploader(
+        "Or upload a single audio clip to inspect",
+        type=[ext.lstrip(".") for ext in sorted(SUPPORTED_INSPECTION_EXTENSIONS)],
+        key="spectrum_upload",
+    )
+
+    temp_path: Path | None = None
+    if uploaded_clip is not None:
+        suffix = Path(uploaded_clip.name).suffix.lower()
+        if suffix not in SUPPORTED_INSPECTION_EXTENSIONS:
+            suffix = ".wav"
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            tmp.write(uploaded_clip.getbuffer())
+            temp_path = Path(tmp.name)
+        selected_path = temp_path
+    elif clips:
+        labels = [p.relative_to(audio_dir).as_posix() if audio_dir else p.name for p in clips]
+        choice = st.selectbox("Clip to inspect", labels, key="spectrum_clip")
+        selected_path = clips[labels.index(choice)]
+    else:
+        st.info("No audio clips available. Load a clips folder or upload a single clip.")
+        return
+
+    max_seconds = st.slider(
+        "Max seconds to analyse per clip", 5, 120, 30, step=5, key="spectrum_max_seconds"
+    )
+    try:
+        inspection = _inspect_path(selected_path, float(max_seconds))
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+    display_name = uploaded_clip.name if uploaded_clip is not None else selected_path.name
+
+    if inspection.status != "ok":
+        st.warning(f"{display_name}: {inspection.message or 'Clip could not be analysed.'}")
+    else:
+        cutoff = inspection.cutoff
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Sample Rate", f"{inspection.sample_rate} Hz")
+        m2.metric("Nyquist", f"{cutoff.nyquist_hz:.0f} Hz")
+        m3.metric(
+            "Estimated Cutoff",
+            f"{cutoff.cutoff_hz:.0f} Hz" if cutoff.cutoff_hz is not None else "None",
+        )
+        m4.metric(
+            "Likely Source Rate",
+            f"{cutoff.likely_source_sample_rate} Hz" if cutoff.likely_source_sample_rate else "—",
+        )
+        verdict = describe_cutoff(inspection)
+        if cutoff.is_low_bandwidth:
+            st.warning(f"⚠️ {display_name}: {verdict}")
+        else:
+            st.success(f"✅ {display_name}: {verdict}")
+        if inspection.message:
+            st.caption(inspection.message)
+        inspection.filename = display_name
+        st.plotly_chart(
+            build_spectrogram_figure(inspection),
+            width="stretch",
+            key=f"spectrum_heatmap_{display_name}",
+        )
+        with st.expander("Average spectrum"):
+            spectrum_df = pd.DataFrame(
+                {
+                    "frequency_hz": inspection.spectrogram.frequencies_hz,
+                    "level_db": cutoff.average_spectrum_db,
+                }
+            )
+            st.line_chart(spectrum_df, x="frequency_hz", y="level_db")
+
+    if clips and st.checkbox(
+        f"Scan all {len(clips)} listed clip(s) for low-bandwidth rolloff", key="spectrum_scan_all"
+    ):
+        rows = []
+        progress = st.progress(0.0)
+        for index, clip in enumerate(clips, start=1):
+            rows.append(
+                _cutoff_row(
+                    clip.relative_to(audio_dir).as_posix() if audio_dir else clip.name,
+                    _inspect_path(clip, float(max_seconds)),
+                )
+            )
+            progress.progress(index / len(clips))
+        progress.empty()
+        scan_df = pd.DataFrame(rows)
+        flagged = int(scan_df["low_bandwidth"].sum())
+        st.metric("Low-Bandwidth Clips", f"{flagged} / {len(scan_df)}")
+        st.dataframe(scan_df, use_container_width=True)
+
+
 tab_demo, tab_audio, tab_report = st.tabs(
     ["📊 Demographic Balance", "🔊 Audio Health", "📝 Markdown Report"]
 )
@@ -187,6 +327,7 @@ with tab_demo:
 with tab_audio:
     if audio_result is None or not audio_result.file_metrics:
         st.info("No audio clips scanned.")
+        render_spectrogram_inspector(audio_dir_path)
     else:
         audio_df = pd.DataFrame([vars(m) for m in audio_result.file_metrics])
         c1, c2 = st.columns(2)
@@ -204,6 +345,95 @@ with tab_audio:
         st.metric("Noisy Clips (SNR below threshold)", audio_result.noisy_files)
         st.subheader("Per-Clip Audio Metrics")
         st.dataframe(audio_df, use_container_width=True)
+
+        st.subheader("Preview Flagged WAV Clips")
+        flagged_clips = list_flagged_wav_clips(
+            audio_dir_path,
+            audio_result.file_metrics,
+            silence_percent / 100,
+        )
+        if flagged_clips:
+            selected_flagged = st.selectbox(
+                "Select a clipped or high-silence WAV clip to play",
+                flagged_clips,
+                format_func=lambda clip: f"{clip.relative_name} ({', '.join(clip.reasons)})",
+                key="flagged_audio_preview",
+            )
+            try:
+                st.audio(read_wav_preview(selected_flagged.path), format="audio/wav")
+            except (OSError, ValueError) as exc:
+                st.warning(f"Unable to play {selected_flagged.relative_name}: {exc}")
+        else:
+            st.info("No playable flagged WAV clips found in the audited audio folder.")
+
+        st.divider()
+        st.subheader("Audio Waveform Visualizer")
+        available_clips = sorted(
+            path
+            for path in audio_dir_path.iterdir()
+            if path.is_file() and path.suffix.lower() in {".wav", ".flac", ".ogg", ".mp3"}
+        ) if audio_dir_path and audio_dir_path.is_dir() else []
+
+
+        if available_clips:
+            selected_clip = st.selectbox(
+                "Select an audio clip",
+                available_clips,
+                format_func=lambda path: path.name,
+                key="audio_waveform_clip_selector",
+            )
+
+            try:
+                audio_data, sample_rate = sf.read(
+                    selected_clip, always_2d=True
+                )
+
+                waveform = audio_data.mean(axis=1)
+
+                time_axis = np.arange(len(waveform)) / sample_rate
+                fig_wave = go.Figure()
+
+                fig_wave.add_trace(
+                    go.Scatter(
+                        x=time_axis,
+                        y=waveform,
+                        mode="lines",
+                        name="Amplitude",
+                    )
+                )
+
+                # Clipping threshold lines
+                fig_wave.add_hline(
+                    y=0.99,
+                    line_dash="dash",
+                    line_color="red",
+                    annotation_text="+0.99",
+                )
+                fig_wave.add_hline(
+                    y=-0.99,
+                    line_dash="dash",
+                    line_color="red",
+                    annotation_text="-0.99",
+                )
+
+                fig_wave.update_layout(
+                    title=f"Waveform: {selected_clip.name}",
+                    xaxis_title="Time (seconds)",
+                    yaxis_title="Amplitude",
+                    yaxis={"range":[-1.05, 1.05]},
+                    template="plotly_white",
+                )
+
+                st.plotly_chart(fig_wave, use_container_width=True)
+
+            except (OSError, RuntimeError, ValueError) as exc:
+                st.error(f"Could not load audio clip: {exc}")
+
+
+        else:
+            st.info("No supported audio files found in the audio directory.")
+
+    render_spectrogram_inspector(audio_dir_path)
 
 with tab_report:
     md_report = generate_markdown_report(

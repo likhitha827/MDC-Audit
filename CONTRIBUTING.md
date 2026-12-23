@@ -33,3 +33,7 @@ Thank you for contributing to **MDC Dataset Quality & Bias Auditor** during **Wi
 ## AI Policy (WOCS)
 - **AI-assisted contributions are allowed**, provided you **understand every line you submit**, test your changes locally (`pytest` and `ruff check .`), and avoid blind copy-pasting.
 - Unexplained, broken, or low-effort AI-generated PRs will be closed without merging.
+
+## Issue Assignment Guidelines
+- **Maximum 2 active issues at a time:** Contributors may hold at most **2 assigned issues** simultaneously and must submit a **separate Pull Request** for each. You can claim a new issue once one of your current PRs is **merged**.
+- **24-hour activity policy:** Please open a Pull Request (or share a brief progress update on the issue) within **24 hours** of being assigned. Issues with no activity after 24 hours may be unassigned so other contributors can pick them up.

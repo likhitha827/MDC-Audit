@@ -32,6 +32,10 @@ Visualizes the dataset's gender, age, and accent distributions, alongside a meta
 
 Displays audio clip duration and silence-ratio distributions, followed by per-clip audio metrics.
 
+The **Preview Flagged WAV Clips** selector lets you play an audited `.wav` flagged for clipping or excessive silence directly in the Audio Health tab. Only the selected file is loaded for playback (maximum 20 MB); missing or unreadable files produce a warning. Clips with ambiguous duplicate filenames are excluded so the wrong recording is never played. This works with a local or mounted audio folder, including the built-in sample data; metadata-only uploads do not provide local audio files.
+
+Also includes a **Spectrogram & Frequency-Cutoff Inspector**: pick a scanned clip (or upload a single clip) to view an interactive log-magnitude STFT spectrogram, the estimated high-frequency cutoff, and a warning when energy rolls off well below the Nyquist frequency (for example 8 kHz audio upsampled to 48 kHz). An optional scan lists the cutoff estimate for every listed clip.
+
 <img width="1600" height="765" alt="audiohealth" src="https://github.com/user-attachments/assets/823a24b4-a405-4e2c-a0cb-4d39e5e91615" />
 
 

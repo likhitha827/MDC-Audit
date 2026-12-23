@@ -190,6 +190,77 @@ def test_audio_directory_reports_low_snr_clips(tmp_path: Path) -> None:
     assert any("estimated SNR below 30.0 dB" in warning for warning in result.warnings)
 
 
+def test_audio_directory_cross_references_metadata_and_files(
+    tmp_path: Path,
+) -> None:
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+
+    sf.write(
+        clips_dir / "clip-1.wav",
+        np.zeros(8000, dtype=np.float32),
+        8000,
+    )
+    sf.write(
+        clips_dir / "orphan.wav",
+        np.zeros(8000, dtype=np.float32),
+        8000,
+    )
+
+    # Metadata references one existing and one missing file.
+    metadata = pd.DataFrame(
+        {
+            "path": ["clip-1.wav", "missing.wav"],
+            "sentence": ["Hello world", "Missing audio"],
+        }
+    )
+
+    result = audit_audio_directory(
+        clips_dir,
+        metadata=metadata,
+        max_files=1,
+    )
+
+    assert result.missing_on_disk_clips == 1
+    assert result.orphan_audio_files == 1
+
+    assert any(
+        "missing on disk" in warning
+        for warning in result.warnings
+    )
+    assert any(
+        "not referenced in metadata" in warning
+        for warning in result.warnings
+    )
+
+    # Quality scanning is limited, but cross-referencing covers all files.
+    assert result.files_scanned == 1
+    # Verify Markdown report.
+    markdown = generate_markdown_report(
+        "Cross-reference test",
+        audio=result,
+    )
+    assert "**Missing-on-Disk Clips:** 1" in markdown
+    assert "**Orphan Audio Files:** 1" in markdown
+
+    # Verify JSON report.
+    json_report = json.loads(
+        generate_json_report(
+            "Cross-reference test",
+            audio=result,
+        )
+    )
+    assert json_report["audio"]["missing_on_disk_clips"] == 1
+    assert json_report["audio"]["orphan_audio_files"] == 1
+
+    # Verify HTML report.
+    html_report = generate_html_report(
+        "Cross-reference test",
+        audio=result,
+    )
+    assert "Missing-on-Disk Clips" in html_report
+    assert "Orphan Audio Files" in html_report
+
 def test_html_report_contains_sections_and_metrics(tmp_path: Path) -> None:
     _, clips_dir = create_sample_dataset(tmp_path, num_clips=6)
     meta = audit_metadata(
@@ -483,6 +554,7 @@ def test_license_info_with_description():
     assert info["license_id"] == "CC-BY-4.0"
     assert info["license_status"] == "recognized"
 
+
 def test_license_guidance_appears_in_all_report_formats() -> None:
     license_name = "CC-BY-SA-4.0"
 
@@ -512,3 +584,51 @@ def test_license_guidance_appears_in_all_report_formats() -> None:
     csv_data = {row["metric"]: row["value"] for row in csv_rows}
     assert csv_data["license_status"] == "recognized"
     assert "same or a compatible license" in csv_data["license_notice"]
+
+
+def test_speaker_dominance_warning() -> None:
+    df = pd.DataFrame(
+        {
+            "client_id": ["speaker1"] * 4 + ["speaker2"] * 6,
+            "sentence": [f"sentence {i}" for i in range(10)],
+        }
+    )
+
+    meta = audit_metadata(df)
+
+    assert any("Speaker dominance" in w for w in meta.warnings)
+
+
+def test_speaker_dominance_boundary_not_flagged() -> None:
+    df = pd.DataFrame(
+        {
+            "client_id": (
+                ["speaker1"] * 3
+                + ["speaker2"] * 3
+                + ["speaker3"] * 2
+                + ["speaker4"] * 2
+            ),
+            "sentence": [f"sentence {i}" for i in range(10)],
+        }
+    )
+
+    meta = audit_metadata(df)
+
+    assert not any("Speaker dominance" in w for w in meta.warnings)
+
+
+def test_duplicate_sentences_warning() -> None:
+    df = pd.DataFrame(
+        {
+            "client_id": ["s1", "s2", "s3"],
+            "sentence": [
+                "Hello everyone",
+                "Good morning",
+                "Hello everyone",
+            ],
+        }
+    )
+
+    meta = audit_metadata(df)
+
+    assert any("Duplicate sentences" in w for w in meta.warnings)    
