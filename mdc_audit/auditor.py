@@ -6,7 +6,10 @@ import csv
 import html
 import io
 import json
+import math
+from collections import Counter
 from dataclasses import asdict, dataclass, field
+from numbers import Real
 from pathlib import Path
 from typing import Any
 
@@ -130,6 +133,8 @@ class AudioFileMetrics:
     peak_amplitude: float
     is_clipped: bool
     silence_ratio: float
+    dc_offset: float
+    zero_crossing_rate: float
     snr_db: float | None = None
     snr_flag: str | None = None
     sentence_word_count: int | None = None
@@ -152,6 +157,8 @@ class AudioAuditResult:
     noisy_files: int = 0
     missing_on_disk_clips: int = 0
     orphan_audio_files: int = 0
+    gender_duration_hours: dict[str, float] = field(default_factory=dict)
+    accent_duration_hours: dict[str, float] = field(default_factory=dict)
 
 
 def adapt_metadata(df: pd.DataFrame) -> pd.DataFrame:
@@ -333,6 +340,10 @@ def _estimate_snr_db(audio: np.ndarray, sample_rate: int) -> float | None:
     return round(float(10.0 * np.log10(signal_power / noise_power)), 2)
 
 
+class _NonFiniteAudioError(ValueError):
+    """A recording contains a non-finite sample in at least one channel."""
+
+
 def audit_audio_file(
     file_path: str | Path,
     clip_threshold: float = 0.99,
@@ -341,12 +352,27 @@ def audit_audio_file(
     slow_speaking_rate_wps: float = 1.0,
     fast_speaking_rate_wps: float = 4.0,
     snr_threshold_db: float = 20.0,
+    *,
+    reject_nonfinite: bool = False,
 ) -> AudioFileMetrics:
     """Compute deterministic audio quality metrics for a single audio file."""
     path = Path(file_path)
     data, sample_rate = sf.read(path, always_2d=True)
+    if reject_nonfinite and not np.isfinite(data).all():
+        raise _NonFiniteAudioError("Non-finite audio samples")
     channels = int(data.shape[1])
     mono = np.mean(data, axis=1).astype(np.float32)
+    # DC offset: absolute mean amplitude
+    dc_offset = (
+        round(float(abs(np.mean(mono))), 6)
+        if len(mono) > 0 else 0.0
+    )
+
+    # Zero Crossing Rate: fraction of adjacent samples with opposite signs
+    zero_crossing_rate = (
+        round(float(np.mean(mono[:-1] * mono[1:] < 0)), 6)
+        if len(mono) > 1 else 0.0
+    )
 
     duration_sec = round(float(len(mono) / sample_rate), 3) if sample_rate > 0 else 0.0
     peak_amplitude = round(float(np.max(np.abs(mono))), 4) if len(mono) > 0 else 0.0
@@ -382,12 +408,138 @@ def audit_audio_file(
         peak_amplitude=peak_amplitude,
         is_clipped=is_clipped,
         silence_ratio=silence_ratio,
+        dc_offset=dc_offset,
+        zero_crossing_rate=zero_crossing_rate,
         snr_db=snr_db,
         snr_flag=snr_flag,
         sentence_word_count=sentence_word_count,
         speaking_rate_wps=speaking_rate_wps,
         speaking_rate_flag=speaking_rate_flag,
     )
+
+
+@dataclass
+class FilterResult:
+    """Original rows retained and per-reason counts across all excluded rows."""
+
+    metadata: pd.DataFrame
+    total_rows: int
+    exclusion_counts: dict[str, int]
+
+    @property
+    def retained_rows(self) -> int:
+        return len(self.metadata)
+
+    @property
+    def excluded_rows(self) -> int:
+        return self.total_rows - self.retained_rows
+
+
+def _filter_clip(root: Path, raw_path: Any, sentence: str | None) -> AudioFileMetrics | str:
+    """Measure a metadata reference or return the reason it could not be measured."""
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\0" in raw_path:
+        return "invalid_path"
+    relative = raw_path.replace("\\", "/")
+    # Reject absolute, drive-relative, UNC and parent paths on every platform.
+    if relative.startswith("/") or ":" in relative or ".." in relative.split("/"):
+        return "unsafe_path"
+    # Win32 may silently open a different file for names ending in spaces or dots.
+    if root.drive and any(part.endswith((" ", ".")) for part in Path(relative).parts):
+        return "invalid_path"
+    try:
+        path = (root / relative).resolve(strict=True)
+        if not path.is_relative_to(root):
+            return "unsafe_path"
+        if not path.is_file():
+            return "unreadable_audio"
+        return audit_audio_file(path, sentence=sentence, reject_nonfinite=True)
+    except _NonFiniteAudioError:
+        return "nonfinite_audio"
+    except FileNotFoundError:
+        return "missing_audio"
+    except (OSError, RuntimeError, ValueError):
+        return "unreadable_audio"
+
+
+def filter_metadata(
+    metadata: pd.DataFrame,
+    audio_dir: str | Path,
+    *,
+    max_silence: float | None = None,
+    min_snr: float | None = None,
+    exclude_clipped: bool = False,
+    min_wps: float | None = None,
+    max_wps: float | None = None,
+) -> FilterResult:
+    """Filter every referenced clip in input order using inclusive quality bounds.
+
+    Silence is a ratio, SNR is in dB and speech rates are words per second.
+    An unavailable required metric excludes the row. Each failed check counts
+    once per row, so reason counts can sum to more than the excluded row count.
+    """
+    limits = (max_silence, min_snr, min_wps, max_wps)
+    if not isinstance(exclude_clipped, bool):
+        raise TypeError("exclude_clipped must be a boolean")
+    if not exclude_clipped and all(value is None for value in limits):
+        raise ValueError("Enable at least one filtering criterion")
+    for value in limits:
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value)
+        ):
+            raise ValueError("Thresholds must be finite numbers")
+    if max_silence is not None and not 0 <= max_silence <= 1:
+        raise ValueError("max_silence must be between 0 and 1")
+    if any(rate is not None and rate < 0 for rate in (min_wps, max_wps)):
+        raise ValueError("Speaking rates must be nonnegative")
+    if min_wps is not None and max_wps is not None and min_wps > max_wps:
+        raise ValueError("min_wps cannot exceed max_wps")
+
+    root = Path(audio_dir).resolve()
+    if not root.is_dir():
+        raise ValueError("Expected an existing audio directory")
+    working = adapt_metadata(metadata)
+    paths = _column_series(working, "path")
+    if paths is None:
+        raise ValueError("Metadata must contain a path or audio_file column")
+    sentences = _column_series(working, "sentence")
+
+    kept: list[int] = []
+    counts: Counter[str] = Counter()
+    for position, raw_path in enumerate(paths):
+        text = sentences.iloc[position] if sentences is not None else None
+        clip = _filter_clip(root, raw_path, str(text) if pd.notna(text) else None)
+        if isinstance(clip, str):
+            counts[clip] += 1
+            continue
+
+        reasons = []
+        if exclude_clipped and clip.is_clipped:
+            reasons.append("clipped")
+        if max_silence is not None:
+            if not math.isfinite(clip.silence_ratio):
+                reasons.append("silence_unavailable")
+            elif clip.silence_ratio > max_silence:
+                reasons.append("high_silence")
+        if min_snr is not None:
+            if clip.snr_db is None or not math.isfinite(clip.snr_db):
+                reasons.append("snr_unavailable")
+            elif clip.snr_db < min_snr:
+                reasons.append("low_snr")
+        if min_wps is not None or max_wps is not None:
+            rate = clip.speaking_rate_wps
+            if rate is None or not math.isfinite(rate):
+                reasons.append("rate_unavailable")
+            elif min_wps is not None and rate < min_wps:
+                reasons.append("slow_speech")
+            elif max_wps is not None and rate > max_wps:
+                reasons.append("fast_speech")
+        if reasons:
+            counts.update(reasons)
+        else:
+            kept.append(position)
+
+    # Positional selection preserves duplicate indices and the original schema.
+    return FilterResult(metadata.iloc[kept].copy(), len(metadata), dict(counts))
 
 
 def audit_audio_directory(
@@ -408,12 +560,48 @@ def audit_audio_directory(
     audio_files = all_audio_files[:max_files]
 
     sentence_by_path: dict[str, str] = {}
+    demographics_by_path: dict[str, tuple[str, str]] = {}
     adapted = adapt_metadata(metadata) if metadata is not None else None
     if adapted is not None:
         paths = _column_series(adapted, "path")
         sentences = _column_series(adapted, "sentence")
+        genders = _column_series(adapted, "gender")
+        accent_column = "accents" if "accents" in adapted.columns else "accent"
+        accents = _column_series(adapted, accent_column)
     else:
-        paths = sentences = None
+        paths = sentences = genders = accents = None
+
+    if paths is not None:
+        for index, raw_path in paths.items():
+            if pd.isna(raw_path):
+                continue
+
+            metadata_path = str(raw_path).replace("\\", "/").strip()
+            filename = Path(metadata_path).name
+
+            if sentences is not None:
+                raw_sentence = sentences.loc[index]
+                if not pd.isna(raw_sentence):
+                    sentence = str(raw_sentence)
+                    sentence_by_path[metadata_path] = sentence
+                    sentence_by_path[filename] = sentence
+
+            gender = genders.loc[index] if genders is not None else None
+            accent = accents.loc[index] if accents is not None else None
+
+            gender = (
+                str(gender).strip()
+                if gender is not None and not pd.isna(gender) and str(gender).strip()
+                else "unspecified"
+            )
+            accent = (
+                str(accent).strip()
+                if accent is not None and not pd.isna(accent) and str(accent).strip()
+                else "unspecified"
+            )
+
+            demographics_by_path[metadata_path] = (gender, accent)
+            demographics_by_path[filename] = (gender, accent)
 
     metadata_paths: set[str] = set()
 
@@ -427,19 +615,10 @@ def audit_audio_directory(
             if metadata_path:
                 metadata_paths.add(metadata_path)
 
-    if paths is not None and sentences is not None:
-        for raw_path, raw_sentence in zip(paths, sentences):
-            if pd.isna(raw_path) or pd.isna(raw_sentence):
-                continue
-            metadata_path = str(raw_path).replace("\\", "/").strip()
-            sentence = str(raw_sentence)
-            sentence_by_path[metadata_path] = sentence
-            sentence_by_path[Path(metadata_path).name] = sentence
-
     audio_paths = {
         file_path.relative_to(directory).as_posix()
         for file_path in all_audio_files
-        }
+    }
 
     missing_paths = set()
     orphan_paths = set()
@@ -450,18 +629,19 @@ def audit_audio_directory(
 
     missing_on_disk_clips = len(missing_paths)
     orphan_audio_files = len(orphan_paths)
-
     metrics: list[AudioFileMetrics] = []
     sample_rates: dict[int, int] = {}
     warnings: list[str] = []
+    gender_duration_sec: dict[str, float] = {}
+    accent_duration_sec: dict[str, float] = {}
     if missing_on_disk_clips > 0:
         warnings.append(
             f"{missing_on_disk_clips} metadata-referenced clip(s) are missing on disk."
         )
 
     if orphan_audio_files > 0:
-         warnings.append(
-             f"{orphan_audio_files} audio file(s) are not referenced in metadata."
+        warnings.append(
+            f"{orphan_audio_files} audio file(s) are not referenced in metadata."
         )
 
     for file_path in audio_files:
@@ -479,8 +659,32 @@ def audit_audio_directory(
         except (OSError, RuntimeError, ValueError) as exc:  # pragma: no cover - defensive for corrupt files
             warnings.append(f"Failed to read {file_path.name}: {exc}")
             continue
+
         metrics.append(item)
         sample_rates[item.sample_rate] = sample_rates.get(item.sample_rate, 0) + 1
+
+        demographics = demographics_by_path.get(
+            relative_path, demographics_by_path.get(file_path.name)
+        )
+
+        if demographics is not None:
+            gender, accent = demographics
+
+            gender_duration_sec[gender] = (
+                gender_duration_sec.get(gender, 0.0) + item.duration_sec
+            )
+            accent_duration_sec[accent] = (
+                accent_duration_sec.get(accent, 0.0) + item.duration_sec
+            )
+    gender_duration_hours = {
+        gender: round(duration / 3600, 6)
+        for gender, duration in gender_duration_sec.items()
+    }
+
+    accent_duration_hours = {
+        accent: round(duration / 3600, 6)
+        for accent, duration in accent_duration_sec.items()
+    }
 
     files_scanned = len(metrics)
     total_duration = round(sum(m.duration_sec for m in metrics), 2)
@@ -488,7 +692,12 @@ def audit_audio_directory(
     clipped_files = sum(1 for m in metrics if m.is_clipped)
     high_silence_files = sum(1 for m in metrics if m.silence_ratio >= silence_warn_ratio)
     noisy_files = sum(1 for m in metrics if m.snr_flag == "noisy")
+    dc_offset_files = sum(1 for m in metrics if m.dc_offset > 0.01)
 
+    if dc_offset_files > 0:
+        warnings.append(
+            f"{dc_offset_files} clip(s) have DC offset above 0.01."
+        )
     if len(sample_rates) > 1:
         warnings.append(
             f"Inconsistent sample rates detected: {sorted(sample_rates.keys())}."
@@ -529,9 +738,11 @@ def audit_audio_directory(
         high_silence_files=high_silence_files,
         file_metrics=metrics,
         warnings=warnings,
-        noisy_files=noisy_files,
-        missing_on_disk_clips=missing_on_disk_clips,
-        orphan_audio_files=orphan_audio_files,
+	noisy_files=noisy_files,
+	missing_on_disk_clips=missing_on_disk_clips,
+	orphan_audio_files=orphan_audio_files,
+	gender_duration_hours=gender_duration_hours,
+	accent_duration_hours=accent_duration_hours,
     )
 
 
@@ -578,13 +789,13 @@ def generate_markdown_report(
             [
                 "## 2. Audio Health",
                 f"- **Files Scanned:** {audio.files_scanned}",
-                f"- **Missing-on-Disk Clips:** {audio.missing_on_disk_clips}",
-                f"- **Orphan Audio Files:** {audio.orphan_audio_files}",
                 f"- **Total Duration:** {audio.total_duration_sec}s (avg {audio.avg_duration_sec}s/clip)",
                 f"- **Sample Rates (Hz):** {audio.sample_rates}",
                 f"- **Clipped Files:** {audio.clipped_files}",
                 f"- **High-Silence Files:** {audio.high_silence_files}",
                 f"- **Noisy Files (low SNR):** {audio.noisy_files}",
+		f"- **Missing-on-Disk Clips:** {audio.missing_on_disk_clips}",
+		f"- **Orphan Audio Files:** {audio.orphan_audio_files}",
                 f"- **SNR Measured Clips:** {sum(m.snr_db is not None for m in audio.file_metrics)}",
                 f"- **Speaking-Rate Measured Clips:** {sum(m.speaking_rate_wps is not None for m in audio.file_metrics)}",
                 f"- **Slow Speaking-Rate Clips:** {sum(m.speaking_rate_flag == 'slow' for m in audio.file_metrics)}",
@@ -592,6 +803,25 @@ def generate_markdown_report(
                 "",
             ]
         )
+        if audio.gender_duration_hours or audio.accent_duration_hours:
+            lines.extend(
+                [
+                    "### Duration-Weighted Demographic Balance",
+                    "",
+                    "**Audio Hours by Gender:**",
+                    *[
+                        f"- **{gender}:** {hours:.4f} hours"
+                        for gender, hours in audio.gender_duration_hours.items()
+                    ],
+                    "",
+                    "**Audio Hours by Accent:**",
+                    *[
+                        f"- **{accent}:** {hours:.4f} hours"
+                        for accent, hours in audio.accent_duration_hours.items()
+                    ],
+                    "",
+                ]
+            )
 
     all_warnings = report["warnings"]
 
@@ -703,27 +933,36 @@ def _html_escape(value: Any) -> str:
         return "N/A"
     return html.escape(str(value), quote=True)
 
-
-def _html_distribution_table(mapping: dict[Any, int], label: str) -> str:
+def _html_distribution_table(
+    mapping: dict[Any, int | float],
+    label: str,
+    value_label: str = "Clips",
+) -> str:
     """Render a distribution mapping as a small HTML table."""
     if not mapping:
         return '<p class="muted">Not available.</p>'
+
     total = sum(mapping.values()) or 1
     rows = []
+
     for key, value in mapping.items():
         pct = 100.0 * value / total
+        display_value = f"{value:.4f}" if isinstance(value, float) else str(value)
+
         rows.append(
             "<tr>"
             f"<td>{_html_escape(key)}</td>"
-            f'<td class="num">{_html_escape(value)}</td>'
+            f'<td class="num">{_html_escape(display_value)}</td>'
             f'<td class="num">{pct:.1f}%</td>'
             f'<td><span class="bar" style="width:{pct:.1f}%"></span></td>'
             "</tr>"
         )
+
     return (
         '<table class="data">'
         f"<caption>{_html_escape(label)}</caption>"
-        "<thead><tr><th>Value</th><th>Clips</th><th>Share</th><th></th></tr></thead>"
+        f"<thead><tr><th>Value</th><th>{_html_escape(value_label)}</th>"
+        "<th>Share</th><th></th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody>"
         "</table>"
     )
@@ -890,14 +1129,20 @@ def generate_html_report(
             + _html_metric_rows(
                 [
                     ("Files Scanned", audio.files_scanned),
-                    ("Missing-on-Disk Clips", audio.missing_on_disk_clips),
-                    ("Orphan Audio Files", audio.orphan_audio_files),
                     ("Total Duration (s)", audio.total_duration_sec),
                     ("Avg. Duration (s/clip)", audio.avg_duration_sec),
                     ("Sample Rates", sample_rates),
                     ("Clipped Files", audio.clipped_files),
                     ("High-Silence Files", audio.high_silence_files),
                     ("Noisy Files (low SNR)", audio.noisy_files),
+		    (
+			"Missing-on-Disk Clips",
+			audio.missing_on_disk_clips,
+		    ),
+		    (
+			"Orphan Audio Files",
+			audio.orphan_audio_files,
+		    ),
                     (
                         "SNR Measured Clips",
                         sum(m.snr_db is not None for m in audio.file_metrics),
@@ -918,6 +1163,29 @@ def generate_html_report(
             )
             + "</tbody></table>"
         )
+        if audio.gender_duration_hours or audio.accent_duration_hours:
+            parts.append("<h3>Duration-Weighted Demographic Balance</h3>")
+
+            if audio.gender_duration_hours:
+                parts.append("<h4>Audio Hours by Gender</h4>")
+                parts.append(
+                    _html_distribution_table(
+                        audio.gender_duration_hours,
+                        "Audio Hours by Gender",
+			value_label = 'Hours'
+                    )
+                )
+
+            if audio.accent_duration_hours:
+                parts.append("<h4>Audio Hours by Accent</h4>")
+                parts.append(
+                    _html_distribution_table(
+                        audio.accent_duration_hours,
+                        "Audio Hours by Accent",
+			value_label = "Hours",
+                    )
+                )
+
         parts.append(_html_file_metrics_table(audio))
     else:
         parts.append('<p class="muted">No audio was scanned for this audit.</p>')

@@ -90,6 +90,78 @@ mdc-audit doctor
 
 `doctor` reports every import and returns a nonzero exit code if any dependency fails to load.
 
+### Filter a training subset
+
+Use `mdc-audit filter` to write a new TSV containing only rows that pass all enabled
+checks. The examples use the equivalent Python module command. Run them from a
+dataset directory with a UTF-8 `validated.tsv` and a `clips/` folder.
+
+- `--metadata` (`-m`) accepts a UTF-8 TSV or CSV with a header. Use `path` and
+  `sentence` (Common Voice) or `audio_file` and `transcription` (Spontaneous Speech).
+  Filtering rejects duplicate headers and ambiguous pairs such as both `path` and
+  `audio_file`. A transcript is optional for audio-only checks.
+- `--audio-dir` (`-a`) is the root for relative recording paths, including subfolders.
+  Use the exact filename, including leading spaces. Both slash styles work.
+  Empty or whitespace-only references, absolute paths and parent traversal are
+  rejected. On Windows, avoid names ending in spaces or dots. The filter rejects
+  them to prevent Windows from silently opening a different file.
+- `--output` (`-o`) must name a new `.tsv` file. Retained rows keep their original
+  columns, field values, order and duplicates, including leading zeros and literal
+  strings such as `NA`. Quoting and line endings may change.
+
+Enable **at least one** of these criteria. Numeric bounds are inclusive.
+
+| Option | Keep a recording when |
+| --- | --- |
+| `--exclude-clipped` | Its peak amplitude after mono downmix and rounding to four decimals is below 0.99. |
+| `--max-silence` | The fraction of mono samples with absolute amplitude below 0.01 is at most this ratio (0–1). |
+| `--min-snr` | Estimated signal-to-noise ratio meets this minimum in dB. |
+| `--min-wps` | The transcript contains at least this many words per second of audio. |
+| `--max-wps` | The transcript contains at most this many words per second of audio. |
+
+Use finite thresholds and nonnegative speaking rates. The minimum rate cannot
+exceed the maximum. Missing, corrupt or inaccessible recordings are excluded.
+A NaN or infinite sample in any channel excludes the recording as
+`nonfinite_audio`, regardless of the selected criteria.
+An unavailable SNR or speaking rate excludes a row only if that measurement is
+required. For example, a blank transcript cannot satisfy a speaking-rate check.
+
+```bash
+# Remove clipped recordings and clips with more than 50% silence
+python -m mdc_audit.cli filter --metadata validated.tsv --audio-dir clips --exclude-clipped --max-silence 0.5 --output clean.tsv
+
+# Require at least 20 dB SNR and 1–4 words per second
+python -m mdc_audit.cli filter --metadata validated.tsv --audio-dir clips --min-snr 20 --min-wps 1 --max-wps 4 --output speech.tsv
+
+# Also write Hugging Face AudioFolder metadata for the retained recordings
+python -m mdc_audit.cli filter --metadata validated.tsv --audio-dir clips --exclude-clipped --output filtered.tsv --hf-output metadata.csv
+```
+
+The summary counts each excluded row once. Reason counts can overlap when a
+clip fails several checks. If no rows qualify, the command warns and writes
+headers only.
+
+For [Hugging Face AudioFolder](https://huggingface.co/docs/hub/datasets-audio),
+place `metadata.csv` beside or above all retained audio files. The CSV uses
+`file_name` paths relative to the CSV directory, maps the required transcript
+column to `text` and keeps compatible extra columns. Avoid existing `audio`,
+`text`, `file_name` and `*_file_name` columns. The CSV references existing files.
+Keep the audio and its directory structure with the metadata. Avoid split-like
+filenames such as `training.tsv` beside the CSV, since automatic split discovery
+can select those files instead. For exact string values, read the TSV as text
+or specify column types when loading the CSV.
+
+**Output safety:** Filtering leaves the input metadata and audio in place.
+Choose unused filenames in existing, writable directories on filesystems that
+support hard links. If hard links are unavailable, choose a compatible destination
+such as a local NTFS volume. Both files are prepared before publication. Each
+output is published separately without overwriting existing files.
+
+If the TSV is published and CSV publication fails, the command reports both
+paths and exits with a nonzero status. It never automatically deletes a published
+destination. Check both paths before retrying, since another process may have
+changed them. Cleanup is limited to temporary staging files and directories.
+
 ## Run with Docker
 
 From the repository root, build the image:

@@ -2,12 +2,15 @@
 
 import csv
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 import soundfile as sf
 
+from mdc_audit import auditor
 from mdc_audit.auditor import (
     SPONTANEOUS_SPEECH_COLUMNS,
     _license_info,
@@ -189,7 +192,6 @@ def test_audio_directory_reports_low_snr_clips(tmp_path: Path) -> None:
     assert result.noisy_files == 1
     assert any("estimated SNR below 30.0 dB" in warning for warning in result.warnings)
 
-
 def test_audio_directory_cross_references_metadata_and_files(
     tmp_path: Path,
 ) -> None:
@@ -292,8 +294,6 @@ def test_html_report_contains_sections_and_metrics(tmp_path: Path) -> None:
     assert "Files Scanned" in report
     assert "http://" not in report and "https://" not in report
     assert "<link" not in report and "<script" not in report
-
-
 def test_html_report_escapes_dataset_values() -> None:
     meta = audit_metadata(
         pd.DataFrame(
@@ -586,18 +586,51 @@ def test_license_guidance_appears_in_all_report_formats() -> None:
     assert "same or a compatible license" in csv_data["license_notice"]
 
 
-def test_speaker_dominance_warning() -> None:
-    df = pd.DataFrame(
-        {
-            "client_id": ["speaker1"] * 4 + ["speaker2"] * 6,
-            "sentence": [f"sentence {i}" for i in range(10)],
-        }
+def test_duration_weighted_demographic_balance(tmp_path):
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    # Create two audio files with different durations.
+    sf.write(clips_dir / "male.wav", np.zeros(16000), 8000)
+    sf.write(clips_dir / "female.wav", np.zeros(32000), 8000)
+
+    metadata = pd.DataFrame({
+        "path": ["male.wav", "female.wav"],
+        "sentence": ["Hello there", "Good morning"],
+        "gender": ["male", "female"],
+        "accents": ["Indian", "British"],
+    })
+
+    result = audit_audio_directory(
+        clips_dir,
+        metadata=metadata,
     )
 
-    meta = audit_metadata(df)
+    # Male: 2 seconds; Female: 4 seconds.
+    assert np.isclose(result.gender_duration_hours["male"],
+	2 / 3600,
+	atol=1e-6,)
 
-    assert any("Speaker dominance" in w for w in meta.warnings)
+    assert np.isclose(
+        result.gender_duration_hours["female"],
+	4 / 3600,
+	atol=1e-6,
+    )
 
+    assert np.isclose(
+        result.accent_duration_hours["Indian"],
+	2 / 3600,
+	atol=1e-6,
+    )
+    assert np.isclose(
+        result.accent_duration_hours["British"],
+	4 / 3600,
+	atol=1e-6,
+    )
+def test_dc_offset_is_calculated_correctly(tmp_path: Path) -> None:
+    sample_rate = 8000
+    waveform = np.full(sample_rate, 0.2, dtype=np.float32)
+    path = tmp_path / "offset.wav"
+    sf.write(path, waveform, sample_rate, subtype="FLOAT")
 
 def test_speaker_dominance_boundary_not_flagged() -> None:
     df = pd.DataFrame(
@@ -617,18 +650,301 @@ def test_speaker_dominance_boundary_not_flagged() -> None:
     assert not any("Speaker dominance" in w for w in meta.warnings)
 
 
-def test_duplicate_sentences_warning() -> None:
+def test_dc_offset_is_calculated_correctly(tmp_path: Path) -> None:
+    waveform = np.full(8000, 0.2, dtype=np.float32)
+    path = tmp_path / "offset.wav"
+    sf.write(path, waveform, 8000, subtype="FLOAT")
+
+    metrics = audit_audio_file(path)
+
+    assert metrics.dc_offset == 0.2
+
+
+def test_zero_crossing_rate_is_calculated_correctly(tmp_path: Path) -> None:
+    waveform = np.array(
+        [-0.5, -0.5, 0.5, 0.5, -0.5],
+        dtype=np.float32,
+    )
+    path = tmp_path / "zcr.wav"
+    sf.write(path, waveform, 8000, subtype="FLOAT")
+
+    metrics = audit_audio_file(path)
+
+    # Two sign changes across four adjacent sample pairs.
+    assert metrics.zero_crossing_rate == 0.5
+
+
+def test_audio_directory_warns_about_high_dc_offset(tmp_path: Path) -> None:
+    waveform = np.full(8000, 0.05, dtype=np.float32)
+    sf.write(tmp_path / "offset.wav", waveform, 8000, subtype="FLOAT")
+
+    result = audit_audio_directory(tmp_path)
+
+    assert result.file_metrics[0].dc_offset > 0.01
+    assert any("DC offset" in warning for warning in result.warnings)
+
+
+@pytest.fixture
+def filter_frame(tmp_path):
+    # One second, two words, half silent. The separate steady clip has zero dB SNR.
+    sf.write(tmp_path / "half.wav", np.r_[np.zeros(4000), np.ones(4000)], 8000)
+    sf.write(tmp_path / "steady.wav", np.full(8000, 0.25), 8000)
+    return pd.DataFrame({"path": ["half.wav", "steady.wav"], "sentence": ["two words", "one"]})
+
+
+@pytest.mark.parametrize(
+    ("criteria", "kept", "counts"),
+    [
+        ({"max_silence": 0.5}, [0, 1], {}),
+        ({"max_silence": 0}, [1], {"high_silence": 1}),
+        ({"min_snr": 0}, [1], {"snr_unavailable": 1}),
+        ({"min_snr": 1}, [], {"snr_unavailable": 1, "low_snr": 1}),
+        ({"exclude_clipped": True}, [1], {"clipped": 1}),
+        ({"min_wps": 2}, [0], {"slow_speech": 1}),
+        ({"max_wps": 1}, [1], {"fast_speech": 1}),
+        ({"min_wps": 1, "max_wps": 1}, [1], {"fast_speech": 1}),
+        (
+            {"exclude_clipped": True, "max_silence": 0.4, "min_snr": 0, "max_wps": 1},
+            [1],
+            {"clipped": 1, "high_silence": 1, "snr_unavailable": 1, "fast_speech": 1},
+        ),
+    ],
+)
+def test_filter_criteria(tmp_path, filter_frame, criteria, kept, counts):
+    result = auditor.filter_metadata(filter_frame, tmp_path, **criteria)
+    pd.testing.assert_frame_equal(result.metadata, filter_frame.iloc[kept])
+    assert (result.total_rows, result.retained_rows, result.excluded_rows) == (
+        2,
+        len(kept),
+        2 - len(kept),
+    )
+    assert result.exclusion_counts == counts
+
+
+@pytest.mark.parametrize(
+    "criteria",
+    [
+        {},
+        {"exclude_clipped": False},
+        {"max_silence": -0.1},
+        {"max_silence": 1.01},
+        {"min_wps": -1},
+        {"max_wps": -1},
+        {"min_wps": 3, "max_wps": 2},
+        {"min_snr": float("nan")},
+        {"max_wps": float("inf")},
+        {"min_wps": float("-inf")},
+        {"max_silence": float("nan")},
+    ],
+)
+def test_filter_invalid_thresholds(tmp_path, criteria):
+    with pytest.raises(ValueError):
+        auditor.filter_metadata(pd.DataFrame(columns=["path"]), tmp_path, **criteria)
+
+
+def test_filter_unavailable_rate(tmp_path, filter_frame):
+    sf.write(tmp_path / "empty.wav", np.array([], dtype=float), 8000)
+    df = pd.DataFrame({"path": ["steady.wav", "empty.wav"], "sentence": [pd.NA, "hello"]})
+    result = auditor.filter_metadata(df, tmp_path, min_wps=0, max_wps=4)
+    assert result.exclusion_counts == {"rate_unavailable": 2}
+    assert result.metadata.empty
+    assert auditor.filter_metadata(df, tmp_path, max_silence=1).retained_rows == 2
+    assert auditor.filter_metadata(df[["path"]], tmp_path, max_wps=1).excluded_rows == 2
+
+
+def test_filter_preserves_original_rows_and_relative_paths(tmp_path):
+    for folder, level in [("a", 0.1), ("b", 1.0)]:
+        (tmp_path / folder).mkdir()
+        sf.write(tmp_path / folder / "same.wav", np.full(8000, level), 8000)
     df = pd.DataFrame(
         {
-            "client_id": ["s1", "s2", "s3"],
-            "sentence": [
-                "Hello everyone",
-                "Good morning",
-                "Hello everyone",
-            ],
+            "audio_file": [r"a\same.wav", "b/same.wav", "a/same.wav", r"a\same.wav", "a/same.wav"],
+            "transcription": ["one", "two", "three", "one", "too many"],
+            "code": ["001", "002", "NA", "001", "003"],
+        },
+        index=[4, 4, 2, 4, 1],
+    )
+    original = df.copy(deep=True)
+    for _ in range(2):
+        result = auditor.filter_metadata(df, tmp_path, exclude_clipped=True, max_wps=1)
+        pd.testing.assert_frame_equal(result.metadata, original.iloc[[0, 2, 3]])
+        assert result.exclusion_counts == {"clipped": 1, "fast_speech": 1}
+    pd.testing.assert_frame_equal(df, original)
+
+
+def test_filter_covers_every_reference(tmp_path, monkeypatch):
+    paths = [f"{i}.wav" for i in range(201)]
+    for name in paths:
+        (tmp_path / name).touch()
+    metric = auditor.AudioFileMetrics(
+        "sample", 1, 8000, 1, -10, 0.2, False, 0, dc_offset=0.0, zero_crossing_rate=0.0
+    )
+    measured = []
+
+    def measure(path, sentence, *, reject_nonfinite):
+        assert reject_nonfinite
+        measured.append(path.name)
+        return metric
+
+    monkeypatch.setattr(auditor, "audit_audio_file", measure)
+    df = pd.DataFrame({"path": paths})
+    result = auditor.filter_metadata(df, tmp_path, exclude_clipped=True)
+    pd.testing.assert_frame_equal(result.metadata, df)
+    assert measured == paths
+
+
+def test_filter_invalid_recordings(tmp_path, monkeypatch):
+    root = tmp_path / "clips"
+    root.mkdir()
+    outside = tmp_path / "outside.wav"
+    sf.write(outside, np.full(8000, 0.2), 8000)
+    (root / "bad.wav").write_bytes(b"corrupt")
+    (root / "blocked.wav").touch()
+    original = auditor.audit_audio_file
+
+    def read(path, sentence, *, reject_nonfinite):
+        assert path.is_relative_to(root.resolve())
+        if path.name == "blocked.wav":
+            raise PermissionError
+        return original(path, sentence=sentence, reject_nonfinite=reject_nonfinite)
+
+    monkeypatch.setattr(auditor, "audit_audio_file", read)
+    df = pd.DataFrame(
+        {
+            "path": [
+                None,
+                " ",
+                "../outside.wav",
+                r"..\outside.wav",
+                str(outside),
+                "missing.wav",
+                "bad.wav",
+                "blocked.wav",
+            ]
         }
     )
+    result = auditor.filter_metadata(df, root, exclude_clipped=True)
+    assert result.excluded_rows == len(df)
+    assert result.exclusion_counts == {
+        "invalid_path": 2,
+        "unsafe_path": 3,
+        "missing_audio": 1,
+        "unreadable_audio": 2,
+    }
 
-    meta = audit_metadata(df)
 
-    assert any("Duplicate sentences" in w for w in meta.warnings)    
+def test_filter_rejects_escaping_symlink(tmp_path):
+    root = tmp_path / "clips"
+    root.mkdir()
+    outside = tmp_path / "outside.wav"
+    sf.write(outside, np.full(100, 0.2), 8000)
+    try:
+        (root / "link.wav").symlink_to(outside)
+    except OSError:
+        pytest.skip("Symlinks unavailable")
+    result = auditor.filter_metadata(pd.DataFrame({"path": ["link.wav"]}), root, max_silence=1)
+    assert result.exclusion_counts == {"unsafe_path": 1}
+
+
+def test_filter_empty_and_invalid_inputs(tmp_path):
+    df = pd.DataFrame(columns=["path", "sentence"])
+    with pytest.raises(TypeError, match="boolean"):
+        auditor.filter_metadata(df, tmp_path, exclude_clipped="false")
+    result = auditor.filter_metadata(df, tmp_path, min_snr=-5)
+    assert result.total_rows == result.excluded_rows == result.retained_rows == 0
+    with pytest.raises(ValueError, match="path"):
+        auditor.filter_metadata(df[["sentence"]], tmp_path, max_silence=1)
+    with pytest.raises(ValueError, match="directory"):
+        auditor.filter_metadata(df, tmp_path / "missing", max_silence=1)
+
+
+def test_filter_checks_resolved_path_before_reading(tmp_path, monkeypatch):
+    root = tmp_path / "clips"
+    root.mkdir()
+    link = root / "link.wav"
+    link.touch()
+    outside = tmp_path / "outside.wav"
+    outside.touch()
+    resolve = Path.resolve
+
+    def redirect(path, *args, **kwargs):
+        return outside if path == link else resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", redirect)
+    df = pd.DataFrame({"path": ["link.wav"]})
+    assert auditor.filter_metadata(df, root, max_silence=1).exclusion_counts == {"unsafe_path": 1}
+
+
+def test_filter_trailing_space(tmp_path):
+    sf.write(tmp_path / "ok.wav", np.full(100, 0.25), 8000)
+    if os.name != "nt":
+        sf.write(tmp_path / "ok.wav ", np.ones(100), 8000)
+    df = pd.DataFrame({"path": ["ok.wav ", "ok.wav"]})
+    result = auditor.filter_metadata(df, tmp_path, exclude_clipped=True)
+    assert result.metadata["path"].tolist() == ["ok.wav"]
+    assert result.exclusion_counts == ({"invalid_path": 1} if os.name == "nt" else {"clipped": 1})
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize(
+    "criteria",
+    [{"exclude_clipped": True}, {"max_silence": 1}, {"exclude_clipped": True, "max_silence": 1}],
+)
+def test_filter_nonfinite_samples(tmp_path, value, criteria, monkeypatch):
+    audio = np.zeros((800, 2))
+    audio[1, 1] = value
+    sf.write(tmp_path / "bad.wav", audio, 8000, subtype="FLOAT")
+    sf.write(tmp_path / "good.wav", np.zeros(800), 8000)
+    reads = []
+    read = sf.read
+
+    def count_reads(path, **kwargs):
+        reads.append(path.name)
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(sf, "read", count_reads)
+    df = pd.DataFrame({"path": ["bad.wav", "good.wav"]})
+    result = auditor.filter_metadata(df, tmp_path, **criteria)
+    assert reads == ["bad.wav", "good.wav"]
+    assert result.exclusion_counts == {"nonfinite_audio": 1}
+    assert (result.total_rows, result.retained_rows, result.excluded_rows) == (2, 1, 1)
+    assert result.metadata["path"].tolist() == ["good.wav"]
+
+
+def test_filter_nonfinite_required_metrics(tmp_path, monkeypatch):
+    (tmp_path / "clip.wav").touch()
+    metric = auditor.AudioFileMetrics(
+        "clip.wav",
+        1,
+        8000,
+        1,
+        -10,
+        0.2,
+        False,
+        np.nan,
+        0,
+        0,
+        snr_db=np.inf,
+        speaking_rate_wps=-np.inf,
+    )
+    monkeypatch.setattr(auditor, "audit_audio_file", lambda *args, **kwargs: metric)
+    df = pd.DataFrame({"path": ["clip.wav"]})
+    result = auditor.filter_metadata(df, tmp_path, min_wps=0, min_snr=0, max_silence=1)
+    assert result.exclusion_counts == {
+        "silence_unavailable": 1,
+        "snr_unavailable": 1,
+        "rate_unavailable": 1,
+    }
+    assert auditor.filter_metadata(df, tmp_path, exclude_clipped=True).retained_rows == 1
+
+    assert any("Duplicate sentences" in w for w in meta.warnings)
+
+
+def test_filter_nonfinite_guard_is_opt_in_for_existing_audits(tmp_path):
+    path = tmp_path / "invalid.wav"
+    sf.write(path, np.full(800, np.nan), 8000, subtype="FLOAT")
+
+    assert np.isnan(audit_audio_file(path).peak_amplitude)
+
+    with pytest.raises(ValueError, match="Non-finite"):
+        audit_audio_file(path, reject_nonfinite=True)

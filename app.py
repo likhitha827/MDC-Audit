@@ -346,6 +346,42 @@ with tab_audio:
         st.subheader("Per-Clip Audio Metrics")
         st.dataframe(audio_df, use_container_width=True)
 
+        # Duration-weighted demographic balance
+        if audio_result.gender_duration_hours or audio_result.accent_duration_hours:
+            st.divider()
+            st.subheader("Duration-Weighted Demographic Balance")
+
+            col_gender, col_accent = st.columns(2)
+
+            with col_gender:
+                if audio_result.gender_duration_hours:
+                    gender_df = pd.DataFrame(
+                        list(audio_result.gender_duration_hours.items()),
+                        columns=["Gender", "Hours"],
+                    )
+                    fig_gender = px.bar(
+                        gender_df,
+                        x="Gender",
+                        y="Hours",
+                        title="Audio Hours by Gender",
+                        text_auto=".4f",
+                    )
+                    st.plotly_chart(fig_gender, use_container_width=True)
+
+            with col_accent:
+                if audio_result.accent_duration_hours:
+                    accent_df = pd.DataFrame(
+                        list(audio_result.accent_duration_hours.items()),
+                        columns=["Accent", "Hours"],
+                    )
+                    fig_accent = px.bar(
+                        accent_df,
+                        x="Accent",
+                        y="Hours",
+                        title="Audio Hours by Accent",
+                        text_auto=".4f",
+                    )
+                    st.plotly_chart(fig_accent, use_container_width=True)
         st.subheader("Preview Flagged WAV Clips")
         flagged_clips = list_flagged_wav_clips(
             audio_dir_path,

@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import csv
+import errno
+import os
+from contextlib import ExitStack
 from importlib import import_module
 from pathlib import Path
+from tempfile import NamedTemporaryFile, mkdtemp
 from typing import Annotated
 
 import typer
@@ -179,6 +184,191 @@ def run(
     )
     if strict and has_warnings:
         raise typer.Exit(code=1)
+
+
+def _load_filter_metadata(source: Path):
+    """Read literal fields without pandas inference, header mangling or skipped records."""
+    import pandas as pd
+
+    delimiter = {".tsv": "\t", ".csv": ","}.get(source.suffix.lower())
+    if delimiter is None:
+        raise ValueError("Expected TSV or CSV metadata")
+    with source.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, delimiter=delimiter, strict=True)
+        header = next(reader, [])
+        if not header or any(not col.strip() or "\0" in col for col in header):
+            raise ValueError("Missing or invalid metadata header")
+        if len(set(header)) != len(header):
+            raise ValueError("Duplicate metadata columns")
+        for pair in ({"path", "audio_file"}, {"sentence", "transcription"}):
+            if pair.issubset(header):
+                raise ValueError(f"Ambiguous metadata columns: {', '.join(sorted(pair))}")
+        rows = []
+        for row in reader:
+            if len(row) != len(header) or any("\0" in value for value in row):
+                raise ValueError(f"Malformed metadata record ending at line {reader.line_num}")
+            rows.append(row)
+    return pd.DataFrame(rows, columns=header, dtype=object)
+
+
+def _hf_metadata(frame, audio_dir: Path, destination: Path):
+    """AudioFolder metadata must be beside or above the referenced files."""
+    for col in frame.columns:
+        if col in {"file_name", "text", "audio"} or col.endswith("_file_name"):
+            raise ValueError(f"Conflicting Hugging Face column: {col}")
+    transcript = "sentence" if "sentence" in frame else "transcription"
+    if transcript not in frame:
+        raise ValueError("Hugging Face export requires sentence or transcription")
+    audio = "path" if "path" in frame else "audio_file"
+    result = frame.rename(columns={audio: "file_name", transcript: "text"})
+    root = audio_dir.resolve(strict=True)
+    references = []
+    for value in frame[audio]:
+        clip = (root / value.replace("\\", "/")).resolve(strict=True)
+        if not clip.is_relative_to(root) or not clip.is_file():
+            raise ValueError("Audio reference changed during filtering")
+        if not clip.is_relative_to(destination.parent):
+            raise ValueError(
+                "Audio outside CSV directory. Place the CSV beside or above the audio."
+            )
+        relative = clip.relative_to(destination.parent).as_posix()
+        if not (destination.parent / relative).samefile(clip):
+            raise ValueError("Cannot verify exported audio reference")
+        references.append(relative)
+    result["file_name"] = references
+    return result
+
+
+def _destination(path: Path, suffix: str, source: Path) -> Path:
+    if path.suffix.lower() != suffix or ":" in path.name or path.is_symlink():
+        raise ValueError(f"Expected a new {suffix} file: {path}")
+    target = path.parent.resolve(strict=True) / path.name
+    if not target.parent.is_dir() or target == source or target.exists():
+        raise ValueError(f"Output already exists or is unsafe: {target}")
+    return target
+
+
+def _publish_filter_outputs(outputs):
+    """Prepare all files privately, then publish each without replacing existing paths."""
+    staged = {}
+    published = []
+
+    def cleanup(path, remove):
+        try:
+            remove()
+        except OSError as exc:
+            typer.echo(f"Warning: cannot clean up {path}: {exc}", err=True)
+
+    with ExitStack() as stack:
+        for target, frame, delimiter in outputs:
+            # Keep cleanup inside a fresh private directory on the target filesystem.
+            # Never recursively remove unexpected entries or unlink a published path.
+            directory = Path(mkdtemp(prefix=".mdc-filter-", dir=target.parent))
+            stack.callback(cleanup, directory, directory.rmdir)
+            with NamedTemporaryFile(
+                mode="w", dir=directory, encoding="utf-8", newline="", delete=False
+            ) as stream:
+                temp = Path(stream.name)
+                stack.callback(cleanup, temp, temp.unlink)
+                staged[target] = temp
+                writer = csv.writer(stream, delimiter=delimiter)
+                writer.writerow(frame.columns)
+                writer.writerows(frame.itertuples(index=False, name=None))
+
+        for target, temp in staged.items():
+            try:
+                os.link(temp, target)
+            except OSError as exc:
+                if published:
+                    typer.echo(
+                        f"TSV publication succeeded at {published[0]}. "
+                        f"CSV publication failed at {target}. Check both paths before retrying.",
+                        err=True,
+                    )
+                if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS) or getattr(
+                    exc, "winerror", None
+                ) in (1, 50):
+                    raise OSError(
+                        f"Publishing {target} requires hard links. "
+                        "Choose a destination on a filesystem that supports them."
+                    ) from exc
+                raise
+            published.append(target)
+
+
+@app.command("filter")
+def filter_command(
+    metadata: Annotated[
+        Path,
+        typer.Option(
+            "--metadata", "-m", exists=True, dir_okay=False, help="Source TSV or CSV metadata."
+        ),
+    ],
+    audio_dir: Annotated[
+        Path,
+        typer.Option(
+            "--audio-dir",
+            "-a",
+            exists=True,
+            file_okay=False,
+            help="Root directory for relative clip paths.",
+        ),
+    ],
+    output: Annotated[Path, typer.Option("--output", "-o", help="New cleaned .tsv file.")],
+    max_silence: Annotated[
+        float | None, typer.Option(help="Maximum silence ratio (0 to 1).")
+    ] = None,
+    min_snr: Annotated[float | None, typer.Option(help="Minimum estimated SNR in dB.")] = None,
+    exclude_clipped: Annotated[
+        bool, typer.Option("--exclude-clipped", help="Exclude clipped audio.")
+    ] = False,
+    min_wps: Annotated[float | None, typer.Option(help="Minimum words per second.")] = None,
+    max_wps: Annotated[float | None, typer.Option(help="Maximum words per second.")] = None,
+    hf_output: Annotated[
+        Path | None,
+        typer.Option(
+            help="Optional new metadata.csv beside or above the audio. No audio is copied."
+        ),
+    ] = None,
+) -> None:
+    """Keep clips meeting all enabled criteria. Enable at least one.
+
+    Bounds are inclusive. Missing required measurements exclude the row.
+    Output directories must exist. Existing files are never replaced.
+    """
+    from mdc_audit.auditor import filter_metadata
+
+    try:
+        source = metadata.resolve(strict=True)
+        tsv = _destination(output, ".tsv", source)
+        hf = _destination(hf_output, ".csv", source) if hf_output is not None else None
+        result = filter_metadata(
+            _load_filter_metadata(metadata),
+            audio_dir,
+            max_silence=max_silence,
+            min_snr=min_snr,
+            exclude_clipped=exclude_clipped,
+            min_wps=min_wps,
+            max_wps=max_wps,
+        )
+        outputs = [(tsv, result.metadata, "\t")]
+        if hf is not None:
+            outputs.append((hf, _hf_metadata(result.metadata, audio_dir, hf), ","))
+        _publish_filter_outputs(outputs)
+    except (OSError, ValueError, csv.Error, RuntimeError) as exc:
+        typer.echo(f"Filter failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        f"Total: {result.total_rows}  Retained: {result.retained_rows}  Excluded: {result.excluded_rows}"
+    )
+    typer.echo("Exclusion reasons (counts can overlap):")
+    for reason, count in sorted(result.exclusion_counts.items()):
+        typer.echo(f"  {reason}: {count}")
+    if not result.retained_rows:
+        typer.echo("Warning: no rows retained. Only headers were written.", err=True)
+    for path, _, _ in outputs:
+        typer.echo(f"Written: {path}")
 
 
 @app.command()
