@@ -130,6 +130,13 @@ Supply external audio files. The CLI does not download datasets or extract
 embedded audio from bytes or nested structures. This adapter does not extend
 `filter` inputs, batch discovery or Streamlit upload formats.
 
+### Export a dataset card
+
+Use `mdc-audit run -m metadata.csv -a clips --format card --language en,ta -o DATASET_CARD.md`
+or choose **Download dataset card** in the Streamlit report tab. Supply a verified
+license identifier with `--license`. The default is marked unknown. Language codes
+are optional, and size categories use metadata rows because audio scans may be capped.
+
 ### Filter a training subset
 
 Use `mdc-audit filter` to write a new TSV containing only rows that pass all enabled

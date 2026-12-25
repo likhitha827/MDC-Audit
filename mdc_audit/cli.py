@@ -79,6 +79,9 @@ def run(
         str,
         typer.Option("--license", "-l", help="Dataset license label."),
     ] = "CC-BY-4.0 (verify on MDC)",
+    language: Annotated[
+        str, typer.Option("--language", help="Comma-separated language codes for dataset cards.")
+    ] = "",
     max_files: Annotated[
         int,
         typer.Option("--max-files", help="Maximum number of audio files to scan."),
@@ -102,7 +105,7 @@ def run(
         str | None,
         typer.Option(
             "--format",
-            help="Report format: markdown, json, csv, or html (defaults to --output extension, else markdown).",
+            help="Report format: markdown, json, csv, html, or card (defaults to --output extension, else markdown).",
         ),
     ] = None,
     strict: Annotated[
@@ -134,6 +137,7 @@ def run(
         audit_audio_directory,
         audit_metadata,
         generate_csv_report,
+        generate_dataset_card,
         generate_html_report,
         generate_json_report,
         generate_markdown_report,
@@ -142,6 +146,7 @@ def run(
 
     report_generators = {
         "markdown": generate_markdown_report,
+        "card": generate_dataset_card,
         "json": generate_json_report,
         "csv": generate_csv_report,
         "html": generate_html_report,
@@ -159,7 +164,7 @@ def run(
         report_format = report_format.lower()
     if report_format not in report_generators:
         raise typer.BadParameter(
-            "Choose one of: markdown, json, csv, html.", param_hint="--format"
+            "Choose one of: markdown, json, csv, html, card.", param_hint="--format"
         )
 
     try:
@@ -185,6 +190,7 @@ def run(
         meta=meta_result,
         audio=audio_result,
         license_name=license_name,
+        **({"language": language} if report_format == "card" else {}),
     )
 
     if output:
