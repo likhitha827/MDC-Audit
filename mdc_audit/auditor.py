@@ -88,6 +88,8 @@ class AudioFileMetrics:
     leading_silence_sec: float = 0.0
     trailing_silence_sec: float = 0.0
     edge_silence_flag: bool = False
+    audio_format: str | None = None
+    audio_subtype: str | None = None
 
 
 @dataclass
@@ -108,6 +110,9 @@ class AudioAuditResult:
     gender_duration_hours: dict[str, float] = field(default_factory=dict)
     accent_duration_hours: dict[str, float] = field(default_factory=dict)
     unreadable_files: list[str] = field(default_factory=list)
+    channel_counts: dict[int, int] = field(default_factory=dict)
+    audio_formats: dict[str, int] = field(default_factory=dict)
+    audio_subtypes: dict[str, int] = field(default_factory=dict)
 
 
 def adapt_metadata(df: pd.DataFrame, *, include_hugging_face: bool = True) -> pd.DataFrame:
@@ -504,6 +509,7 @@ def audit_audio_file(
     """
     path = Path(file_path)
     data, sample_rate = sf.read(path, always_2d=True)
+    audio_info = sf.info(path)
     if reject_nonfinite and not np.isfinite(data).all():
         raise _NonFiniteAudioError("Non-finite audio samples")
     channels = int(data.shape[1])
@@ -585,6 +591,8 @@ def audit_audio_file(
         leading_silence_sec=leading_silence_sec,
         trailing_silence_sec=trailing_silence_sec,
         edge_silence_flag=edge_silence_flag,
+        audio_format=audio_info.format,
+        audio_subtype=audio_info.subtype,
     )
 
 
@@ -841,6 +849,9 @@ def audit_audio_directory(
 
     metrics: list[AudioFileMetrics] = []
     sample_rates: dict[int, int] = {}
+    channel_counts: dict[int, int] = {}
+    audio_formats: dict[str, int] = {}
+    audio_subtypes: dict[str, int] = {}
     warnings: list[str] = []
     unreadable_files: list[str] = []
     gender_duration_sec: dict[str, float] = {}
@@ -880,6 +891,11 @@ def audit_audio_directory(
 
         metrics.append(item)
         sample_rates[item.sample_rate] = sample_rates.get(item.sample_rate, 0) + 1
+        channel_counts[item.channels] = channel_counts.get(item.channels, 0) + 1
+        if item.audio_format:
+            audio_formats[item.audio_format] = audio_formats.get(item.audio_format, 0) + 1
+        if item.audio_subtype:
+            audio_subtypes[item.audio_subtype] = audio_subtypes.get(item.audio_subtype, 0) + 1
 
         demographics = demographics_by_path.get(relative_path)
 
@@ -917,6 +933,18 @@ def audit_audio_directory(
     if len(sample_rates) > 1:
         warnings.append(
             f"Inconsistent sample rates detected: {sorted(sample_rates.keys())}."
+        )
+    if len(channel_counts) > 1:
+        warnings.append(
+            f"Inconsistent channel counts detected: {sorted(channel_counts.keys())}."
+        )
+    if len(audio_formats) > 1:
+        warnings.append(
+            f"Inconsistent audio formats detected: {sorted(audio_formats.keys())}."
+        )
+    if len(audio_subtypes) > 1:
+        warnings.append(
+            f"Inconsistent audio subtypes detected: {sorted(audio_subtypes.keys())}."
         )
     if clipped_files > 0:
         warnings.append(
@@ -960,6 +988,9 @@ def audit_audio_directory(
 	gender_duration_hours=gender_duration_hours,
 	accent_duration_hours=accent_duration_hours,
 	unreadable_files=unreadable_files,
+        channel_counts=channel_counts,
+        audio_formats=audio_formats,
+        audio_subtypes=audio_subtypes,
     )
 
 
@@ -1071,6 +1102,9 @@ def generate_markdown_report(
                 f"- **Files Scanned:** {audio.files_scanned}",
                 f"- **Total Duration:** {audio.total_duration_sec}s (avg {audio.avg_duration_sec}s/clip)",
                 f"- **Sample Rates (Hz):** {audio.sample_rates}",
+                f"- **Channel Counts:** {audio.channel_counts}",
+                f"- **Audio Formats:** {audio.audio_formats}",
+                f"- **Audio Subtypes:** {audio.audio_subtypes}",
                 f"- **Clipped Files:** {audio.clipped_files}",
                 f"- **High-Silence Files:** {audio.high_silence_files}",
                 f"- **Noisy Files (low SNR):** {audio.noisy_files}",
@@ -1403,6 +1437,9 @@ def generate_html_report(
                     ("Total Duration (s)", audio.total_duration_sec),
                     ("Avg. Duration (s/clip)", audio.avg_duration_sec),
                     ("Sample Rates", sample_rates),
+                    ("Channel Counts", audio.channel_counts),
+                    ("Audio Formats", audio.audio_formats),
+                    ("Audio Subtypes", audio.audio_subtypes),
                     ("Clipped Files", audio.clipped_files),
                     ("High-Silence Files", audio.high_silence_files),
                     ("Noisy Files (low SNR)", audio.noisy_files),
