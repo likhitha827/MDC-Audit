@@ -9,6 +9,7 @@ import json
 import math
 import unicodedata
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from numbers import Real
 from pathlib import Path, PurePosixPath
@@ -1715,3 +1716,392 @@ def inspect_audio_clip(
 ) -> spectrum.ClipInspection:
     """Inspect one clip's spectrogram and frequency cutoff; bad files return an error status."""
     return spectrum.inspect_audio_clip(file_path, max_seconds=max_seconds, n_fft=n_fft)
+
+
+# --- Deterministic ASR WER / CER evaluation (Issue #82) ---
+
+
+@dataclass
+class SampleEvalResult:
+    """Word and character error metrics for a single ground-truth/prediction pair."""
+
+    path: str
+    reference: str
+    prediction: str
+    word_edits: int
+    ref_words: int
+    wer: float
+    char_edits: int
+    ref_chars: int
+    cer: float
+
+
+@dataclass
+class AsrEvalResult:
+    """Corpus-level WER/CER evaluation summary and worst-error examples."""
+
+    total_ground_truth: int
+    total_predictions: int
+    matched_clips: int
+    missing_predictions: int
+    unmatched_predictions: int
+    exact_matches: int
+    total_word_edits: int
+    total_ref_words: int
+    wer: float
+    total_char_edits: int
+    total_ref_chars: int
+    cer: float
+    worst_examples: list[SampleEvalResult] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def levenshtein_distance(reference: Sequence[Any], hypothesis: Sequence[Any]) -> int:
+    """Compute exact Levenshtein edit distance in O(min(N, M)) space using pure Python."""
+    ref_len = len(reference)
+    hyp_len = len(hypothesis)
+    if ref_len == 0:
+        return hyp_len
+    if hyp_len == 0:
+        return ref_len
+    if ref_len < hyp_len:
+        reference, hypothesis = hypothesis, reference
+        ref_len, hyp_len = hyp_len, ref_len
+
+    previous = list(range(hyp_len + 1))
+    for i, ref_item in enumerate(reference, start=1):
+        current = [i]
+        for j, hyp_item in enumerate(hypothesis, start=1):
+            cost = 0 if ref_item == hyp_item else 1
+            current.append(
+                min(
+                    previous[j] + 1,
+                    current[j - 1] + 1,
+                    previous[j - 1] + cost,
+                )
+            )
+        previous = current
+    return previous[-1]
+
+
+def _coerce_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and math.isnan(value):
+        return ""
+    return str(value)
+
+
+def normalize_asr_text(text: Any) -> str:
+    """Normalize text deterministically for ASR scoring: NFKC, casefold, strip punctuation."""
+    raw = unicodedata.normalize("NFKC", _coerce_text(text)).casefold()
+    # Replace punctuation with spaces instead of empty strings so hyphenated/comma-joined
+    # tokens stay separated while Unicode combining marks in non-Latin scripts remain intact.
+    cleaned = "".join(" " if unicodedata.category(ch).startswith("P") else ch for ch in raw)
+    return " ".join(cleaned.split())
+
+
+def _safe_error_rate(edits: int, reference_length: int) -> float:
+    if reference_length > 0:
+        return round(edits / reference_length, 4)
+    return 0.0 if edits == 0 else 1.0
+
+
+def compute_wer_cer(
+    reference: Any,
+    hypothesis: Any,
+    *,
+    normalize: bool = True,
+) -> dict[str, Any]:
+    """Compute word and character Levenshtein edit counts and error rates for one pair."""
+    if normalize:
+        ref_text = normalize_asr_text(reference)
+        hyp_text = normalize_asr_text(hypothesis)
+    else:
+        ref_text = _coerce_text(reference).strip()
+        hyp_text = _coerce_text(hypothesis).strip()
+
+    ref_words = ref_text.split()
+    hyp_words = hyp_text.split()
+    word_edits = levenshtein_distance(ref_words, hyp_words)
+    char_edits = levenshtein_distance(ref_text, hyp_text)
+    ref_word_count = len(ref_words)
+    ref_char_count = len(ref_text)
+    return {
+        "word_edits": word_edits,
+        "ref_words": ref_word_count,
+        "hyp_words": len(hyp_words),
+        "wer": _safe_error_rate(word_edits, ref_word_count),
+        "char_edits": char_edits,
+        "ref_chars": ref_char_count,
+        "hyp_chars": len(hyp_text),
+        "cer": _safe_error_rate(char_edits, ref_char_count),
+    }
+
+
+def _load_delimited_text_table(path: str | Path, *, label: str) -> pd.DataFrame:
+    """Load a CSV or TSV file strictly while preserving literal text tokens like 'NA'."""
+    source = Path(path)
+    if not source.is_file():
+        raise ValueError(f"Expected a local CSV or TSV {label} file: {source}")
+    delimiter = {".tsv": "\t", ".csv": ","}.get(source.suffix.lower())
+    if delimiter is None:
+        raise ValueError(f"Expected CSV or TSV {label} file")
+    try:
+        with source.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.reader(stream, delimiter=delimiter, strict=True)
+            header = next(reader, [])
+            if not header or any(not col.strip() or "\0" in col for col in header):
+                raise ValueError(f"Missing or invalid {label} header")
+            if len(set(header)) != len(header):
+                raise ValueError(f"Duplicate {label} columns")
+            rows: list[list[str]] = []
+            for row in reader:
+                if len(row) != len(header) or any("\0" in field for field in row):
+                    raise ValueError(f"Malformed {label} record at line {reader.line_num}")
+                rows.append(row)
+    except csv.Error as exc:
+        raise ValueError(f"Malformed {label} file: {exc}") from exc
+    return pd.DataFrame(rows, columns=header, dtype=object)
+
+
+def load_ground_truth_table(path: str | Path) -> pd.DataFrame:
+    """Load ground-truth TSV/CSV/Parquet metadata while preserving literal transcript strings."""
+    source = Path(path)
+    if source.suffix.lower() in {".tsv", ".csv"}:
+        return adapt_metadata(_load_delimited_text_table(source, label="ground truth"))
+    return load_metadata_tsv(source)
+
+
+def load_predictions_table(path: str | Path) -> pd.DataFrame:
+    """Load an ASR predictions CSV or TSV file preserving literal text strings."""
+    return _load_delimited_text_table(path, label="predictions")
+
+
+def _adapt_predictions(df: pd.DataFrame) -> pd.DataFrame:
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("Predictions must be a pandas DataFrame")
+    adapted = df.copy()
+    if "path" not in adapted.columns:
+        for alias in ("audio_file", "file_name", "filename", "clip"):
+            if alias in adapted.columns:
+                adapted["path"] = _column_series(adapted, alias)
+                break
+    if "prediction" not in adapted.columns:
+        for alias in ("hypothesis", "pred", "transcript", "text"):
+            if alias in adapted.columns:
+                adapted["prediction"] = _column_series(adapted, alias)
+                break
+    if not {"path", "prediction"}.issubset(adapted.columns):
+        raise ValueError("Predictions must contain 'path' and 'prediction' columns.")
+    return adapted
+
+
+def _index_text_column(
+    df: pd.DataFrame,
+    text_column: str,
+    *,
+    label: str,
+) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    paths = _column_series(df, "path")
+    texts = _column_series(df, text_column)
+    if paths is None or texts is None:
+        raise ValueError(f"Missing required columns in {label}.")
+    for raw_path, raw_text in zip(paths.tolist(), texts.tolist(), strict=True):
+        clip = _coerce_text(raw_path).strip()
+        if not clip:
+            raise ValueError(f"Empty clip path found in {label}.")
+        if clip in mapping:
+            raise ValueError(f"Duplicate clip path in {label}: {clip}")
+        mapping[clip] = _coerce_text(raw_text)
+    return mapping
+
+
+def evaluate_asr_predictions(
+    ground_truth: pd.DataFrame,
+    predictions: pd.DataFrame,
+    *,
+    top_k: int = 10,
+    normalize: bool = True,
+) -> AsrEvalResult:
+    """Evaluate ASR predictions deterministically against ground-truth transcripts."""
+    if top_k < 0:
+        raise ValueError("--top-k must be 0 or greater.")
+
+    gt_adapted = adapt_metadata(ground_truth)
+    if not {"path", "sentence"}.issubset(gt_adapted.columns):
+        raise ValueError("Ground truth metadata must contain 'path' and 'sentence' columns.")
+    pred_adapted = _adapt_predictions(predictions)
+
+    gt_map = _index_text_column(gt_adapted, "sentence", label="ground truth")
+    pred_map = _index_text_column(pred_adapted, "prediction", label="predictions")
+    if not gt_map:
+        raise ValueError("Ground truth contains no evaluation rows.")
+
+    matched_keys = [clip for clip in gt_map if clip in pred_map]
+    if not matched_keys:
+        raise ValueError("No overlapping clip paths between ground truth and predictions.")
+
+    missing_predictions = len(gt_map) - len(matched_keys)
+    unmatched_predictions = len(pred_map) - len(matched_keys)
+
+    total_word_edits = 0
+    total_ref_words = 0
+    total_char_edits = 0
+    total_ref_chars = 0
+    exact_matches = 0
+    error_samples: list[SampleEvalResult] = []
+
+    for clip in matched_keys:
+        reference = gt_map[clip]
+        prediction = pred_map[clip]
+        scores = compute_wer_cer(reference, prediction, normalize=normalize)
+        total_word_edits += scores["word_edits"]
+        total_ref_words += scores["ref_words"]
+        total_char_edits += scores["char_edits"]
+        total_ref_chars += scores["ref_chars"]
+        if scores["word_edits"] == 0 and scores["char_edits"] == 0:
+            exact_matches += 1
+        else:
+            error_samples.append(
+                SampleEvalResult(
+                    path=clip,
+                    reference=reference,
+                    prediction=prediction,
+                    word_edits=scores["word_edits"],
+                    ref_words=scores["ref_words"],
+                    wer=scores["wer"],
+                    char_edits=scores["char_edits"],
+                    ref_chars=scores["ref_chars"],
+                    cer=scores["cer"],
+                )
+            )
+
+    error_samples.sort(
+        key=lambda item: (
+            -item.wer,
+            -item.word_edits,
+            -item.cer,
+            -item.char_edits,
+            item.path,
+        )
+    )
+    worst_examples = error_samples[:top_k] if top_k > 0 else []
+
+    warnings: list[str] = []
+    if missing_predictions:
+        warnings.append(
+            f"Missing predictions for {missing_predictions} ground-truth clip(s)."
+        )
+    if unmatched_predictions:
+        warnings.append(
+            f"Ignored {unmatched_predictions} prediction(s) not found in ground truth."
+        )
+
+    return AsrEvalResult(
+        total_ground_truth=len(gt_map),
+        total_predictions=len(pred_map),
+        matched_clips=len(matched_keys),
+        missing_predictions=missing_predictions,
+        unmatched_predictions=unmatched_predictions,
+        exact_matches=exact_matches,
+        total_word_edits=total_word_edits,
+        total_ref_words=total_ref_words,
+        wer=_safe_error_rate(total_word_edits, total_ref_words),
+        total_char_edits=total_char_edits,
+        total_ref_chars=total_ref_chars,
+        cer=_safe_error_rate(total_char_edits, total_ref_chars),
+        worst_examples=worst_examples,
+        warnings=warnings,
+    )
+
+
+def _md_cell(text: str) -> str:
+    return " ".join(text.replace("|", "\\|").splitlines()).strip()
+
+
+def generate_eval_markdown_report(result: AsrEvalResult) -> str:
+    """Render deterministic ASR evaluation results as Markdown."""
+    lines = [
+        "# MDC ASR Evaluation Report",
+        "",
+        "## Summary",
+        (
+            f"- **Matched Clips:** {result.matched_clips} / {result.total_ground_truth} "
+            f"(predictions rows: {result.total_predictions})"
+        ),
+        f"- **Exact Matches:** {result.exact_matches}",
+        (
+            f"- **Overall WER:** {result.wer:.2%} "
+            f"({result.total_word_edits} word edits / {result.total_ref_words} ref words)"
+        ),
+        (
+            f"- **Overall CER:** {result.cer:.2%} "
+            f"({result.total_char_edits} char edits / {result.total_ref_chars} ref chars)"
+        ),
+        f"- **Missing Predictions:** {result.missing_predictions}",
+        f"- **Unmatched Predictions:** {result.unmatched_predictions}",
+        "",
+        "## Worst-Error Examples",
+    ]
+    if result.worst_examples:
+        lines.extend(
+            [
+                "| Path | WER | CER | Word Edits | Reference | Prediction |",
+                "| --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for sample in result.worst_examples:
+            lines.append(
+                f"| {_md_cell(sample.path)} | {sample.wer:.2%} | {sample.cer:.2%} | "
+                f"{sample.word_edits}/{sample.ref_words} | "
+                f"{_md_cell(sample.reference)} | {_md_cell(sample.prediction)} |"
+            )
+    else:
+        lines.append("- None (all evaluated predictions match cleanly).")
+
+    if result.warnings:
+        lines.extend(["", "## Warnings"])
+        lines.extend(f"- {warning}" for warning in result.warnings)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def generate_eval_json_report(result: AsrEvalResult) -> str:
+    """Render deterministic ASR evaluation results as JSON."""
+    return json.dumps(asdict(result), indent=2, ensure_ascii=False)
+
+
+def generate_eval_csv_report(result: AsrEvalResult) -> str:
+    """Render deterministic ASR evaluation worst-error rows as CSV."""
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["section", "metric_or_path", "value", "cer", "word_edits", "ref_words", "reference", "prediction"])
+    for key, value in (
+        ("matched_clips", result.matched_clips),
+        ("total_ground_truth", result.total_ground_truth),
+        ("total_predictions", result.total_predictions),
+        ("exact_matches", result.exact_matches),
+        ("wer", result.wer),
+        ("cer", result.cer),
+        ("total_word_edits", result.total_word_edits),
+        ("total_ref_words", result.total_ref_words),
+        ("total_char_edits", result.total_char_edits),
+        ("total_ref_chars", result.total_ref_chars),
+        ("missing_predictions", result.missing_predictions),
+        ("unmatched_predictions", result.unmatched_predictions),
+    ):
+        writer.writerow(["summary", key, value, "", "", "", "", ""])
+    for sample in result.worst_examples:
+        writer.writerow([
+            "worst_example",
+            sample.path,
+            sample.wer,
+            sample.cer,
+            sample.word_edits,
+            sample.ref_words,
+            sample.reference,
+            sample.prediction,
+        ])
+    return output.getvalue()
