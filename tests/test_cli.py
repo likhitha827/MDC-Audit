@@ -148,6 +148,7 @@ def _patch_auditor(monkeypatch, *, meta_warnings=(), audio_warnings=()):
         generate_markdown_report=lambda **_kw: "# Report\n",
         generate_json_report=lambda **_kw: "{}\n",
         generate_csv_report=lambda **_kw: "",
+        generate_dataset_card=lambda **_kw: "",
         generate_html_report=lambda **_kw: "<html></html>",
     )
     monkeypatch.setitem(__import__("sys").modules, "mdc_audit.auditor", fake)

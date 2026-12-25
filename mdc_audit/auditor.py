@@ -1030,6 +1030,86 @@ def generate_quarantine_csv(
     return output.getvalue()
 
 
+def _card_text(value: str) -> str:
+    """Keep user-provided labels on one line and out of Markdown markup."""
+    text = html.escape(" ".join(value.split()), quote=False)
+    return "".join("\\" + c if c in "\\`*_[]|~" else c for c in text)
+
+
+def _size_category(count: int) -> str:
+    bounds = ("1K", "10K", "100K", "1M", "10M", "100M", "1B", "10B", "100B", "1T")
+    lower = ""
+    for exponent, upper in enumerate(bounds, start=3):
+        if count < 10**exponent:
+            return f"{lower}n<{upper}"
+        lower = f"{upper}<"
+    return "n>1T"
+
+
+def generate_dataset_card(
+    dataset_name: str,
+    meta: MetadataAuditResult | None = None,
+    audio: AudioAuditResult | None = None,
+    license_name: str = "unknown",
+    language: str = "",
+) -> str:
+    """Render a Hugging Face dataset card without inferring rights or language."""
+    license_id = license_name.strip().lower()
+    if not license_id or "verify" in license_id:
+        license_id = "unknown"
+    elif not all(c.isascii() and (c.isalnum() or c in ".-") for c in license_id):
+        license_id = "other"
+    languages = list(dict.fromkeys(code.strip() for code in language.split(",") if code.strip()))
+    # Audio scans may be capped, so only metadata establishes dataset size.
+    sizes = [_size_category(meta.total_clips)] if meta is not None else []
+    # JSON strings and arrays are valid YAML flow values, even for codes like "no".
+    lines = [
+        "---",
+        f"license: {json.dumps(license_id)}",
+        f"language: {json.dumps(languages)}",
+        f"size_categories: {json.dumps(sizes)}",
+        "---",
+        "",
+        f"# Dataset Card for {_card_text(dataset_name)}",
+        "",
+        f"**License:** {_card_text(license_name) or 'unknown'}",
+        "",
+        "## Demographic Balance",
+        "",
+    ]
+    if meta is None:
+        lines.append("Metadata was not audited.")
+    else:
+        lines.extend([
+            f"- Total clips: {meta.total_clips}",
+            f"- Unique speakers: {meta.unique_speakers if meta.unique_speakers is not None else 'N/A'}",
+        ])
+        for label, counts in (
+            ("Gender", meta.gender_distribution),
+            ("Age", meta.age_distribution),
+            ("Top accents", meta.accent_distribution),
+        ):
+            lines.extend(["", f"### {label}", ""])
+            lines.extend(_format_dict_bullets({_card_text(k): v for k, v in counts.items()}))
+    lines.extend(["", "## Audio Health", ""])
+    if audio is None:
+        lines.append("Audio was not audited.")
+    else:
+        lines.extend([
+            f"- Files scanned: {audio.files_scanned}",
+            f"- Total duration: {audio.total_duration_sec} seconds",
+            f"- Clipped files: {audio.clipped_files}",
+            f"- High-silence files: {audio.high_silence_files}",
+            f"- Noisy files: {audio.noisy_files}",
+            f"- Unreadable files: {len(audio.unreadable_files)}",
+        ])
+    warnings = [w for result in (meta, audio) if result for w in result.warnings]
+    if warnings:
+        lines.extend(["", "## Audit warnings", ""])
+        lines.extend(f"- {_card_text(w)}" for w in warnings)
+    return "\n".join(lines) + "\n"
+
+
 def generate_markdown_report(
     dataset_name: str,
     meta: MetadataAuditResult | None = None,

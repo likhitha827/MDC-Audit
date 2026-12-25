@@ -22,6 +22,7 @@ from mdc_audit.auditor import (
     audit_audio_directory,
     audit_metadata,
     generate_csv_report,
+    generate_dataset_card,
     generate_html_report,
     generate_json_report,
     generate_markdown_report,
@@ -531,6 +532,14 @@ with tab_audio:
     render_spectrogram_inspector(audio_dir_path)
 
 with tab_report:
+    card_language = st.text_input("Dataset card language codes", placeholder="e.g. en, ta")
+    st.download_button(
+        label="Download dataset card",
+        data=generate_dataset_card(dataset_name, meta_result, audio_result, license_name, card_language),
+        file_name="DATASET_CARD.md",
+        mime="text/markdown",
+    )
+
     md_report = generate_markdown_report(
         dataset_name=dataset_name,
         meta=meta_result,
