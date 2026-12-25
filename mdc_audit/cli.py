@@ -493,5 +493,98 @@ def batch(
         typer.echo(report)
 
 
+@app.command("eval")
+def eval_command(
+    ground_truth: Annotated[
+        Path,
+        typer.Option(
+            "--ground-truth",
+            "-g",
+            exists=True,
+            dir_okay=False,
+            help="Ground-truth metadata TSV/CSV/Parquet (e.g. validated.tsv).",
+        ),
+    ],
+    predictions: Annotated[
+        Path,
+        typer.Option(
+            "--predictions",
+            "-p",
+            exists=True,
+            dir_okay=False,
+            help="ASR prediction CSV/TSV file with 'path' and 'prediction' columns.",
+        ),
+    ],
+    top_k: Annotated[
+        int,
+        typer.Option("--top-k", "-k", help="Maximum number of worst-error examples to display."),
+    ] = 10,
+    normalize: Annotated[
+        bool,
+        typer.Option(
+            "--normalize/--no-normalize",
+            help="Normalize case and Unicode punctuation before scoring WER/CER.",
+        ),
+    ] = True,
+    report_format: Annotated[
+        str | None,
+        typer.Option(
+            "--format",
+            help="Output format: markdown, json, or csv (defaults to --output extension, else markdown).",
+        ),
+    ] = None,
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Optional path to save the evaluation report."),
+    ] = None,
+    quiet: Annotated[
+        bool,
+        typer.Option("--quiet", "-q", help="Suppress stdout when writing --output to a file."),
+    ] = False,
+) -> None:
+    """Evaluate ASR predictions deterministically against ground-truth transcripts."""
+    from mdc_audit.auditor import (
+        evaluate_asr_predictions,
+        generate_eval_csv_report,
+        generate_eval_json_report,
+        generate_eval_markdown_report,
+        load_ground_truth_table,
+        load_predictions_table,
+    )
+
+    if top_k < 0:
+        raise typer.BadParameter("--top-k must be 0 or greater.", param_hint="--top-k")
+
+    generators = {
+        "markdown": generate_eval_markdown_report,
+        "json": generate_eval_json_report,
+        "csv": generate_eval_csv_report,
+    }
+    if report_format is None:
+        suffix = output.suffix.lower() if output else ""
+        report_format = {".json": "json", ".csv": "csv", ".md": "markdown"}.get(suffix, "markdown")
+    else:
+        report_format = report_format.lower()
+    if report_format not in generators:
+        raise typer.BadParameter("Choose one of: markdown, json, csv.", param_hint="--format")
+
+    try:
+        gt_df = load_ground_truth_table(ground_truth)
+        pred_df = load_predictions_table(predictions)
+        result = evaluate_asr_predictions(gt_df, pred_df, top_k=top_k, normalize=normalize)
+    except (OSError, TypeError, ValueError) as exc:
+        typer.echo(f"Evaluation failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    report = generators[report_format](result)
+    if output:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(report, encoding="utf-8", newline="" if report_format == "csv" else None)
+        if not quiet:
+            typer.echo(f"Report written to {output}")
+    elif not quiet:
+        typer.echo(report)
+
+
 if __name__ == "__main__":
     app()
