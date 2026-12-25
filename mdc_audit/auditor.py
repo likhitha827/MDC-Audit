@@ -7,6 +7,7 @@ import html
 import io
 import json
 import math
+import unicodedata
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from numbers import Real
@@ -241,6 +242,103 @@ def _normalized_counts(df: pd.DataFrame, column: str, top_n: int = 15) -> dict[s
     return {str(k): int(v) for k, v in counts.items()}
 
 
+def _unicode_script_name(character: str) -> str | None:
+    """Return a best-effort Unicode script name for a letter."""
+    if not unicodedata.category(character).startswith("L"):
+        return None
+
+    name = unicodedata.name(character, "")
+    if not name:
+        return None
+
+    tokens = name.split()
+    markers = {
+        "LETTER", "SYLLABLE", "IDEOGRAPH", "CHARACTER",
+        "RADICAL", "VOWEL", "CONSONANT", "SIGN", "SYLLABICS",
+    }
+
+    marker_index = next(
+        (index for index, token in enumerate(tokens) if token in markers or token.startswith("IDEOGRAPH-")),
+        None,
+    )
+    if marker_index is None:
+        return None
+
+    modifiers = {
+        "CAPITAL", "SMALL", "MODIFIER", "FINAL",
+        "INITIAL", "MEDIAL", "ISOLATED",
+    }
+    script_tokens = [
+        token for token in tokens[:marker_index]
+        if token not in modifiers
+    ]
+    if not script_tokens:
+        return None
+
+    # Normalize the CJK ideograph family into one script label.
+    if script_tokens[:2] == ["CJK", "UNIFIED"]:
+        return "CJK"
+
+    return " ".join(script_tokens)
+
+
+def analyze_unicode_scripts(sentences: list[str | None]) -> dict[str, Any]:
+    """Summarize Unicode scripts and identify mixed-script and outlier sentences.
+
+    Script identification uses Unicode character names and is deterministic.
+    Only Unicode letters contribute to script counts.
+    """
+    sentence_results: list[dict[str, Any]] = []
+    corpus_counts: Counter[str] = Counter()
+
+    for index, sentence in enumerate(sentences):
+        counts: Counter[str] = Counter()
+
+        if isinstance(sentence, str):
+            for character in sentence:
+                script = _unicode_script_name(character)
+                if script is not None:
+                    counts[script] += 1
+
+        corpus_counts.update(counts)
+        highest = max(counts.values(), default=0)
+        dominant = sorted(
+            script for script, count in counts.items()
+            if count == highest and highest > 0
+        )
+
+        sentence_results.append({
+            "index": index,
+            "script_counts": dict(sorted(counts.items())),
+            "dominant_scripts": dominant,
+            "mixed_script": len(counts) > 1,
+        })
+
+    corpus_highest = max(corpus_counts.values(), default=0)
+    corpus_dominant = sorted(
+        script for script, count in corpus_counts.items()
+        if count == corpus_highest and corpus_highest > 0
+    )
+
+    mixed_indices = [
+        item["index"] for item in sentence_results if item["mixed_script"]
+    ]
+    unexpected_indices = [
+        item["index"]
+        for item in sentence_results
+        if item["dominant_scripts"]
+        and not set(item["dominant_scripts"]).intersection(corpus_dominant)
+    ]
+
+    return {
+        "sentences": sentence_results,
+        "script_counts": dict(sorted(corpus_counts.items())),
+        "dominant_scripts": corpus_dominant,
+        "mixed_script_sentences": mixed_indices,
+        "unexpected_script_sentences": unexpected_indices,
+    }
+
+
 def audit_metadata(
     df: pd.DataFrame,
     gender_imbalance_threshold: float = 0.70,
@@ -291,6 +389,25 @@ def audit_metadata(
         duplicate_count = int(sentence_series.dropna().astype(str).duplicated().sum())
         if duplicate_count > 0:
             warnings.append(f"Duplicate sentences: {duplicate_count} duplicate sentence entries found.")
+
+    if sentence_series is not None:
+        script_summary = analyze_unicode_scripts(sentence_series.tolist())
+
+        mixed_count = len(script_summary["mixed_script_sentences"])
+        if mixed_count:
+            warnings.append(
+                f"Unicode script consistency: {mixed_count} sentence(s) contain "
+                "multiple Unicode scripts."
+            )
+
+        outlier_count = len(script_summary["unexpected_script_sentences"])
+        dominant_scripts = script_summary["dominant_scripts"]
+        if outlier_count and dominant_scripts:
+            expected = ", ".join(dominant_scripts)
+            warnings.append(
+                f"Unicode script consistency: {outlier_count} sentence(s) have "
+                f"a dominant script outside the corpus baseline ({expected})."
+            )
 
     # Flag obvious demographic imbalances
     if gender_dist and total_clips > 0:

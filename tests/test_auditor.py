@@ -822,6 +822,78 @@ def test_cli_infers_html_format_from_output_extension(tmp_path: Path) -> None:
     assert "Audio Health" in content
 
 
+def test_analyze_unicode_scripts_latin_only() -> None:
+    result = auditor.analyze_unicode_scripts([
+        "Hello world",
+        "Good morning!",
+    ])
+
+    assert result["dominant_scripts"] == ["LATIN"]
+    assert result["script_counts"]["LATIN"] > 0
+    assert result["mixed_script_sentences"] == []
+    assert result["unexpected_script_sentences"] == []
+
+
+def test_analyze_unicode_scripts_detects_mixed_scripts() -> None:
+    result = auditor.analyze_unicode_scripts([
+        "Hello \u0928\u092e\u0938\u094d\u0924\u0947",
+        "\u0928\u092e\u0938\u094d\u0924\u0947 \u0926\u0941\u0928\u093f\u092f\u093e",
+    ])
+
+    assert result["mixed_script_sentences"] == [0]
+    assert result["sentences"][0]["script_counts"]["LATIN"] > 0
+    assert result["sentences"][0]["script_counts"]["DEVANAGARI"] > 0
+
+
+def test_analyze_unicode_scripts_detects_unexpected_outlier() -> None:
+    result = auditor.analyze_unicode_scripts([
+        "\u0928\u092e\u0938\u094d\u0924\u0947 \u0926\u0941\u0928\u093f\u092f\u093e",
+        "\u0906\u092a \u0915\u0948\u0938\u0947 \u0939\u0948\u0902",
+        "Hello world",
+    ])
+
+    assert result["dominant_scripts"] == ["DEVANAGARI"]
+    assert result["unexpected_script_sentences"] == [2]
+
+
+def test_analyze_unicode_scripts_ignores_punctuation_digits_and_empty_values() -> None:
+    result = auditor.analyze_unicode_scripts([
+        "!!! 123 ...",
+        None,
+        "",
+        "\u0928\u092e\u0938\u094d\u0924\u0947 123!",
+    ])
+
+    assert result["script_counts"].get("DEVANAGARI", 0) > 0
+    assert "LATIN" not in result["script_counts"]
+    assert result["mixed_script_sentences"] == []
+    assert result["unexpected_script_sentences"] == []
+
+
+def test_audit_metadata_reports_unicode_script_warnings() -> None:
+    df = pd.DataFrame({
+        "sentence": [
+            "\u0928\u092e\u0938\u094d\u0924\u0947 \u0926\u0941\u0928\u093f\u092f\u093e",
+            "\u0906\u092a \u0915\u0948\u0938\u0947 \u0939\u0948\u0902",
+            "Hello world",
+            "\u0928\u092e\u0938\u094d\u0924\u0947 Hello",
+        ],
+    })
+
+    result = audit_metadata(df)
+
+    assert any(
+        "Unicode script consistency" in warning
+        and "multiple Unicode scripts" in warning
+        for warning in result.warnings
+    )
+    assert any(
+        "Unicode script consistency" in warning
+        and "outside the corpus baseline" in warning
+        for warning in result.warnings
+    )
+
+
 def test_gender_warning_threshold_is_configurable() -> None:
     df = pd.DataFrame({"gender": ["male_masculine"] * 6 + ["female_feminine"] * 4})
     default = audit_metadata(df)
@@ -1490,3 +1562,10 @@ def test_edge_silence_audio_file_metrics_constructor_defaults() -> None:
     assert metrics.leading_silence_sec == 0.0
     assert metrics.trailing_silence_sec == 0.0
     assert metrics.edge_silence_flag is False
+
+def test_analyze_unicode_scripts_recognizes_cjk_ideographs() -> None:
+    result = auditor.analyze_unicode_scripts(["\u4e2d"])
+
+    assert result["script_counts"] == {"CJK": 1}
+    assert result["dominant_scripts"] == ["CJK"]
+    assert result["mixed_script_sentences"] == []
