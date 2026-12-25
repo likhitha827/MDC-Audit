@@ -15,6 +15,7 @@ import plotly.graph_objects as go
 import soundfile as sf
 import streamlit as st
 
+from mdc_audit import __version__
 from mdc_audit.audio_preview import list_flagged_wav_clips, read_wav_preview
 from mdc_audit.auditor import (
     adapt_metadata,
@@ -153,6 +154,12 @@ else:
         meta_df = load_metadata_tsv(tsv_input.strip())
     if audio_input.strip() and Path(audio_input.strip()).is_dir():
         audio_dir_path = Path(audio_input.strip())
+
+st.sidebar.divider()
+st.sidebar.caption(f"MDC Audit v{__version__}")
+st.sidebar.caption(
+    "License reminder: verify each dataset's license on Mozilla Data Collective before use."
+)
 
 if meta_df is None and audio_dir_path is None:
     st.info("Select **Load Built-in Sample Dataset** or provide your Mozilla Data Collective files in the sidebar.")
