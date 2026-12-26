@@ -1569,3 +1569,45 @@ def test_analyze_unicode_scripts_recognizes_cjk_ideographs() -> None:
     assert result["script_counts"] == {"CJK": 1}
     assert result["dominant_scripts"] == ["CJK"]
     assert result["mixed_script_sentences"] == []
+
+
+def test_audio_directory_warns_for_mixed_channel_counts(tmp_path: Path) -> None:
+    mono = np.zeros(8000, dtype=np.float32)
+    stereo = np.zeros((8000, 2), dtype=np.float32)
+    sf.write(tmp_path / "mono.wav", mono, 8000, subtype="PCM_16")
+    sf.write(tmp_path / "stereo.wav", stereo, 8000, subtype="PCM_16")
+
+    result = audit_audio_directory(tmp_path)
+
+    assert result.channel_counts == {1: 1, 2: 1}
+    assert any("Inconsistent channel counts" in warning for warning in result.warnings)
+
+
+def test_audio_directory_warns_for_mixed_audio_subtypes(tmp_path: Path) -> None:
+    waveform = np.full(8000, 0.25, dtype=np.float32)
+    sf.write(tmp_path / "pcm.wav", waveform, 8000, subtype="PCM_16")
+    sf.write(tmp_path / "float.wav", waveform, 8000, subtype="FLOAT")
+
+    result = audit_audio_directory(tmp_path)
+
+    assert result.audio_formats == {"WAV": 2}
+    assert result.audio_subtypes == {"PCM_16": 1, "FLOAT": 1}
+    assert any("Inconsistent audio subtypes" in warning for warning in result.warnings)
+
+
+def test_audio_directory_does_not_warn_for_consistent_encoding(tmp_path: Path) -> None:
+    waveform = np.full(8000, 0.25, dtype=np.float32)
+    sf.write(tmp_path / "first.wav", waveform, 8000, subtype="PCM_16")
+    sf.write(tmp_path / "second.wav", waveform, 8000, subtype="PCM_16")
+
+    result = audit_audio_directory(tmp_path)
+
+    assert result.channel_counts == {1: 2}
+    assert result.audio_formats == {"WAV": 2}
+    assert result.audio_subtypes == {"PCM_16": 2}
+    assert not any(
+        "Inconsistent channel counts" in warning
+        or "Inconsistent audio formats" in warning
+        or "Inconsistent audio subtypes" in warning
+        for warning in result.warnings
+    )
