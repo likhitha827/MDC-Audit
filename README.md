@@ -2,8 +2,6 @@
 
 A fast, deterministic (**No AI**) **CLI & Streamlit dashboard** for auditing **Mozilla Data Collective (MDC)** open speech and language datasets before you train or publish models.
 
-Built for **Winter of Code Social (WOCS)** — designed to be modular, beginner-friendly, and easy for contributors to extend.
-
 **🌐 Live Demo:** https://mdc-audit.streamlit.app
 
 ---
