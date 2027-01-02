@@ -107,6 +107,16 @@ class SentenceLeakageResult:
 
 
 @dataclass
+class DemographicCoverageResult:
+    """Summary of demographic and accent coverage gaps across dataset splits."""
+
+    splits_checked: list[str]
+    missing_by_split: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+    low_count_slices: dict[str, dict[str, dict[str, int]]] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
 class TranscriptHygieneResult:
     """Counts of transcript hygiene issues detected in metadata sentences."""
 
@@ -130,6 +140,7 @@ class MetadataAuditResult:
     warnings: list[str] = field(default_factory=list)
     speaker_leakage: SpeakerLeakageResult | None = None
     sentence_leakage: SentenceLeakageResult | None = None
+    demographic_coverage: DemographicCoverageResult | None = None
     transcript_hygiene: TranscriptHygieneResult | None = None
 
 
@@ -767,6 +778,86 @@ def check_sentence_leakage(
     )
 
 
+def check_split_demographic_coverage(
+    source: pd.DataFrame | str | Path,
+    *,
+    split_column: str = "split",
+    min_clips_per_slice: int = 5,
+) -> DemographicCoverageResult:
+    """Compare gender, age, and accent coverage across dataset splits."""
+    df = _coerce_speaker_table(source)
+    split_series = _normalized_non_empty_series(df, split_column)
+    if split_series is None or split_series.empty:
+        return DemographicCoverageResult(splits_checked=[])
+
+    splits = list(dict.fromkeys(split_series.tolist()))
+    if len(splits) < 2:
+        return DemographicCoverageResult(splits_checked=splits)
+
+    accent_col = "accents" if "accents" in df.columns else "accent"
+    demographic_columns = [
+        col for col in ("gender", "age", accent_col) if col in df.columns
+    ]
+    if not demographic_columns:
+        return DemographicCoverageResult(splits_checked=splits)
+
+    missing_by_split: dict[str, dict[str, list[str]]] = {}
+    low_count_slices: dict[str, dict[str, dict[str, int]]] = {}
+    warnings: list[str] = []
+
+    for col in demographic_columns:
+        col_series = _normalized_non_empty_series(df, col)
+        if col_series is None or col_series.empty:
+            continue
+
+        valid_idx = split_series.index.intersection(col_series.index)
+        if valid_idx.empty:
+            continue
+
+        scoped = pd.DataFrame(
+            {
+                "split": split_series.loc[valid_idx],
+                "value": col_series.loc[valid_idx],
+            }
+        )
+        scoped = scoped[scoped["value"].str.lower() != "unspecified"]
+        if scoped.empty:
+            continue
+
+        all_values = set(scoped["value"].tolist())
+        for split_name in splits:
+            split_values = scoped.loc[scoped["split"] == split_name, "value"]
+            counts = {
+                str(k): int(v) for k, v in split_values.value_counts().items()
+            }
+            missing = sorted(all_values - set(counts.keys()))
+            if missing:
+                missing_by_split.setdefault(split_name, {})[col] = missing
+                warnings.append(
+                    f"Demographic coverage gap: '{split_name}' split is missing "
+                    f"{col} value(s) present in other splits: {', '.join(missing)}."
+                )
+
+            low = {
+                k: v for k, v in sorted(counts.items()) if v < min_clips_per_slice
+            }
+            if low:
+                low_count_slices.setdefault(split_name, {})[col] = low
+                details = ", ".join(f"{k} ({v})" for k, v in low.items())
+                warnings.append(
+                    f"Low demographic coverage: '{split_name}' split has "
+                    f"{len(low)} {col} slice(s) with fewer than "
+                    f"{min_clips_per_slice} clip(s): {details}."
+                )
+
+    return DemographicCoverageResult(
+        splits_checked=splits,
+        missing_by_split=missing_by_split,
+        low_count_slices=low_count_slices,
+        warnings=warnings,
+    )
+
+
 _URL_OR_HTML_RE = re.compile(r"(?:https?://\S+|www\.\S+|<[^>]+>)", re.IGNORECASE)
 _DIGIT_RE = re.compile(r"[0-9]")
 
@@ -931,6 +1022,11 @@ def audit_metadata(
         sentence_leakage = check_sentence_leakage(df)
         warnings.extend(sentence_leakage.warnings)
 
+    demographic_coverage: DemographicCoverageResult | None = None
+    if "split" in df.columns:
+        demographic_coverage = check_split_demographic_coverage(df)
+        warnings.extend(demographic_coverage.warnings)
+
     return MetadataAuditResult(
         total_clips=total_clips,
         unique_speakers=unique_speakers,
@@ -942,6 +1038,7 @@ def audit_metadata(
         warnings=warnings,
         speaker_leakage=speaker_leakage,
         sentence_leakage=sentence_leakage,
+        demographic_coverage=demographic_coverage,
         transcript_hygiene=transcript_hygiene,
     )
 
@@ -1876,6 +1973,27 @@ def generate_markdown_report(
                     "",
                 ]
             )
+        if meta.demographic_coverage is not None and meta.demographic_coverage.splits_checked:
+            cov = meta.demographic_coverage
+            missing_count = sum(
+                len(vals)
+                for cols in cov.missing_by_split.values()
+                for vals in cols.values()
+            )
+            low_count = sum(
+                len(slices)
+                for cols in cov.low_count_slices.values()
+                for slices in cols.values()
+            )
+            lines.extend(
+                [
+                    "### Split Demographic Coverage",
+                    f"- **Splits Checked:** {', '.join(cov.splits_checked)}",
+                    f"- **Missing Demographic Values:** {missing_count}",
+                    f"- **Low-Count Slices:** {low_count}",
+                    "",
+                ]
+            )
 
     if audio is not None:
         lines.extend(
@@ -2226,6 +2344,30 @@ def generate_html_report(
                         ("Unexpanded Digits (0-9)", hygiene.unexpanded_digits),
                         ("URLs or HTML Tags", hygiene.urls_or_html),
                         ("Non-Printable Characters", hygiene.non_printable_chars),
+                    ]
+                )
+                + "</tbody></table>"
+            )
+        if meta.demographic_coverage is not None and meta.demographic_coverage.splits_checked:
+            cov = meta.demographic_coverage
+            missing_count = sum(
+                len(vals)
+                for cols in cov.missing_by_split.values()
+                for vals in cols.values()
+            )
+            low_count = sum(
+                len(slices)
+                for cols in cov.low_count_slices.values()
+                for slices in cols.values()
+            )
+            parts.append("<h3>Split Demographic Coverage</h3>")
+            parts.append(
+                '<table class="data"><tbody>'
+                + _html_metric_rows(
+                    [
+                        ("Splits Checked", ", ".join(cov.splits_checked)),
+                        ("Missing Demographic Values", missing_count),
+                        ("Low-Count Slices", low_count),
                     ]
                 )
                 + "</tbody></table>"

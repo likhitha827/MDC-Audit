@@ -24,6 +24,7 @@ from mdc_audit.auditor import (
     audit_metadata,
     check_sentence_leakage,
     check_speaker_leakage,
+    check_split_demographic_coverage,
     detect_metadata_schema,
     generate_csv_report,
     generate_html_report,
@@ -2113,3 +2114,50 @@ def test_audit_metadata_and_reports_flag_sentence_leakage() -> None:
 
     html_report = generate_html_report("Sentence Leak Test", meta=meta)
     assert "Sentence leakage:" in html_report
+
+
+def test_check_split_demographic_coverage_balanced() -> None:
+    df = pd.DataFrame(
+        {
+            "split": ["train"] * 10 + ["test"] * 10,
+            "gender": ["female_feminine"] * 5 + ["male_masculine"] * 5 + ["female_feminine"] * 5 + ["male_masculine"] * 5,
+            "accent": ["us"] * 5 + ["uk"] * 5 + ["us"] * 5 + ["uk"] * 5,
+        }
+    )
+    result = check_split_demographic_coverage(df, min_clips_per_slice=5)
+    assert result.splits_checked == ["train", "test"]
+    assert result.missing_by_split == {}
+    assert result.low_count_slices == {}
+    assert result.warnings == []
+
+
+def test_check_split_demographic_coverage_gaps_and_reports() -> None:
+    df = pd.DataFrame(
+        {
+            "client_id": [f"s{i}" for i in range(12)],
+            "split": ["train"] * 8 + ["test"] * 4,
+            "sentence": [f"sentence {i}" for i in range(12)],
+            "gender": ["female_feminine"] * 4 + ["male_masculine"] * 4 + ["male_masculine"] * 4,
+            "accent": ["us"] * 5 + ["indian"] * 3 + ["us"] * 4,
+        }
+    )
+    meta = audit_metadata(df)
+    assert meta.demographic_coverage is not None
+    cov = meta.demographic_coverage
+    assert cov.missing_by_split == {"test": {"gender": ["female_feminine"], "accent": ["indian"]}}
+    assert "indian" in cov.low_count_slices["train"]["accent"]
+    assert any("Demographic coverage gap: 'test' split is missing gender" in w for w in meta.warnings)
+    assert any("Demographic coverage gap: 'test' split is missing accent" in w for w in meta.warnings)
+
+    md_report = generate_markdown_report("Coverage Test", meta=meta)
+    assert "### Split Demographic Coverage" in md_report
+    assert "**Missing Demographic Values:** 2" in md_report
+
+    json_report = json.loads(generate_json_report("Coverage Test", meta=meta))
+    assert json_report["metadata"]["demographic_coverage"]["missing_by_split"] == {
+        "test": {"gender": ["female_feminine"], "accent": ["indian"]}
+    }
+
+    html_report = generate_html_report("Coverage Test", meta=meta)
+    assert "<h3>Split Demographic Coverage</h3>" in html_report
+    assert "Missing Demographic Values" in html_report
