@@ -197,6 +197,8 @@ def run(
         output.write_text(report, encoding="utf-8", newline="" if report_format == "csv" else None)
         if not quiet:
             typer.echo(f"Report written to {output}")
+    elif not quiet:
+        typer.echo(report)
 
     if quarantine_out is not None:
         from mdc_audit.auditor import generate_quarantine_csv
@@ -209,8 +211,6 @@ def run(
         quarantine_out.write_text(quarantine_csv, encoding="utf-8", newline="")
         if not quiet:
             typer.echo(f"Quarantine list written to {quarantine_out}")
-    elif not quiet:
-        typer.echo(report)
 
     has_warnings = bool(
         (meta_result and meta_result.warnings) or (audio_result and audio_result.warnings)
