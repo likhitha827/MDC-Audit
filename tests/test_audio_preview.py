@@ -61,6 +61,30 @@ def test_ambiguous_basenames_are_not_misidentified(tmp_path: Path) -> None:
     ) == []
 
 
+def test_duplicate_basenames_match_when_relative_path_is_set(tmp_path: Path) -> None:
+    first = _wav(tmp_path / "one" / "clip.wav")
+    second = _wav(tmp_path / "two" / "clip.wav")
+    metrics = [
+        SimpleNamespace(
+            filename="clip.wav",
+            relative_path="one/clip.wav",
+            is_clipped=True,
+            silence_ratio=0.0,
+        ),
+        SimpleNamespace(
+            filename="clip.wav",
+            relative_path="two/clip.wav",
+            is_clipped=False,
+            silence_ratio=0.8,
+        ),
+    ]
+    clips = list_flagged_wav_clips(tmp_path, metrics, 0.5)
+    assert [(c.path, c.relative_name, c.reasons) for c in clips] == [
+        (first, "one/clip.wav", ("Clipping",)),
+        (second, "two/clip.wav", ("High silence",)),
+    ]
+
+
 def test_empty_or_missing_directory_has_no_previews(tmp_path: Path) -> None:
     flagged = [_metric("missing.wav", clipped=True)]
     assert list_flagged_wav_clips(tmp_path, flagged, 0.5) == []

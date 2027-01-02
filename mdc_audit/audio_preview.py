@@ -45,6 +45,7 @@ def list_flagged_wav_clips(
         and path.is_file()
         and path.resolve().is_relative_to(root)
     ]
+    paths_by_rel = {path.relative_to(audio_dir).as_posix(): path for path in paths}
     path_counts = Counter(path.name for path in paths)
     unique_paths = {path.name: path for path in paths if path_counts[path.name] == 1}
     matches: list[FlaggedWavClip] = []
@@ -55,7 +56,8 @@ def list_flagged_wav_clips(
             reasons.append("Clipping")
         if metric.silence_ratio >= silence_threshold:
             reasons.append("High silence")
-        path = unique_paths.get(metric.filename)
+        rel_path = getattr(metric, "relative_path", None)
+        path = paths_by_rel.get(rel_path) if rel_path else unique_paths.get(metric.filename)
         if reasons and path is not None:
             matches.append(
                 FlaggedWavClip(

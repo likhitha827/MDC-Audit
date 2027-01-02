@@ -168,6 +168,7 @@ class AudioFileMetrics:
     edge_silence_flag: bool = False
     audio_format: str | None = None
     audio_subtype: str | None = None
+    relative_path: str | None = None
 
 
 @dataclass
@@ -1092,6 +1093,7 @@ def audit_audio_file(
     *,
     reject_nonfinite: bool = False,
     edge_silence_threshold_sec: float = 1.5,
+    relative_path: str | None = None,
 ) -> AudioFileMetrics:
     """Compute deterministic audio quality metrics for a single audio file.
 
@@ -1186,6 +1188,7 @@ def audit_audio_file(
         edge_silence_flag=edge_silence_flag,
         audio_format=audio_info.format,
         audio_subtype=audio_info.subtype,
+        relative_path=relative_path or path.name,
     )
 
 
@@ -1516,10 +1519,11 @@ def audit_audio_directory(
                 snr_threshold_db=snr_threshold_db,
                 clip_threshold=clip_threshold,
                 edge_silence_threshold_sec=edge_silence_threshold_sec,
+                relative_path=relative_path,
             )
         except (OSError, RuntimeError, ValueError) as exc:  # pragma: no cover - defensive for corrupt files
-            warnings.append(f"Failed to read {file_path.name}: {exc}")
-            unreadable_files.append(file_path.name)
+            warnings.append(f"Failed to read {relative_path}: {exc}")
+            unreadable_files.append(relative_path)
             continue
 
         metrics.append(item)
@@ -1719,38 +1723,41 @@ def collect_quarantine_clips(
     if not 0.0 <= silence_warn_ratio <= 1.0:
         raise ValueError("silence_warn_ratio must be between 0 and 1")
 
-    entries_by_name: dict[str, list[str]] = {}
+    entries_by_path: dict[str, tuple[str, list[str]]] = {}
 
-    def record(filename: str, reason: str) -> None:
-        reasons = entries_by_name.setdefault(filename, [])
+    def record(rel_path: str, filename: str, reason: str) -> None:
+        _, reasons = entries_by_path.setdefault(rel_path, (filename, []))
         if reason not in reasons:
             reasons.append(reason)
 
     for metric in audio.file_metrics:
+        rel_path = metric.relative_path or metric.filename
         if metric.is_clipped:
-            record(metric.filename, "clipped")
+            record(rel_path, metric.filename, "clipped")
         if metric.silence_ratio >= silence_warn_ratio:
-            record(metric.filename, "high_silence")
+            record(rel_path, metric.filename, "high_silence")
         if (
             snr_threshold_db is not None
             and metric.snr_db is not None
             and metric.snr_db < snr_threshold_db
-        ) or metric.snr_flag == "noisy":
-            record(metric.filename, "low_snr")
+        ):
+            record(rel_path, metric.filename, "low_snr")
 
-    for filename in audio.unreadable_files:
-        record(filename, "unreadable")
+    for unreadable in audio.unreadable_files:
+        rel_path = unreadable.replace("\\", "/")
+        record(rel_path, PurePosixPath(rel_path).name, "unreadable")
 
     for warning in audio.warnings:
         prefix = "Failed to read "
         if warning.startswith(prefix) and ": " in warning:
             failed_name = warning[len(prefix) :].split(": ", 1)[0].strip()
             if failed_name:
-                record(failed_name, "unreadable")
+                rel_path = failed_name.replace("\\", "/")
+                record(rel_path, PurePosixPath(rel_path).name, "unreadable")
 
     return [
-        {"filename": filename, "reasons": reasons}
-        for filename, reasons in entries_by_name.items()
+        {"filename": filename, "path": rel_path, "reasons": reasons}
+        for rel_path, (filename, reasons) in entries_by_path.items()
     ]
 
 
@@ -1760,7 +1767,7 @@ def generate_quarantine_csv(
     silence_warn_ratio: float = 0.50,
     snr_threshold_db: float | None = 20.0,
 ) -> str:
-    """Render flagged audio filenames and failure reasons as CSV."""
+    """Render flagged audio filenames, failure reasons, and paths as CSV."""
     flagged = collect_quarantine_clips(
         audio,
         silence_warn_ratio=silence_warn_ratio,
@@ -1768,9 +1775,9 @@ def generate_quarantine_csv(
     )
     output = io.StringIO(newline="")
     writer = csv.writer(output)
-    writer.writerow(("filename", "reasons"))
+    writer.writerow(("filename", "reasons", "path"))
     for entry in flagged:
-        writer.writerow((entry["filename"], ";".join(entry["reasons"])))
+        writer.writerow((entry["filename"], ";".join(entry["reasons"]), entry["path"]))
     return output.getvalue()
 
 
