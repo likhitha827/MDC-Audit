@@ -424,9 +424,8 @@ def analyze_unicode_scripts(sentences: list[str | None]) -> dict[str, Any]:
 
 def _coerce_speaker_table(source: pd.DataFrame | str | Path) -> pd.DataFrame:
     """Load a metadata table from path or adapt an existing DataFrame."""
-    if isinstance(source, (str, Path)):
-        return load_metadata_tsv(source)
-    return adapt_metadata(source)
+    df = load_metadata_tsv(source) if isinstance(source, (str, Path)) else adapt_metadata(source)
+    return df.reset_index(drop=True)
 
 
 def _normalized_non_empty_series(df: pd.DataFrame, column: str) -> pd.Series | None:
