@@ -46,6 +46,8 @@ def _validate_member_path(member_name: str, dest_root: Path) -> Path:
         raise ValueError(f"Unsafe absolute ZIP entry path: {member_name!r}")
 
     posix_path = PurePosixPath(normalized)
+    if not posix_path.parts:
+        raise ValueError(f"Empty ZIP entry path: {member_name!r}")
     if ":" in posix_path.parts[0]:
         raise ValueError(f"Unsafe drive-qualified ZIP entry path: {member_name!r}")
     if any(part == ".." for part in posix_path.parts):

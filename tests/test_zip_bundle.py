@@ -11,7 +11,7 @@ import pytest
 
 from mdc_audit.auditor import audit_audio_directory, audit_metadata, load_metadata_tsv
 from mdc_audit.sample_data import create_sample_dataset
-from mdc_audit.zip_bundle import safe_extract_zip_bundle
+from mdc_audit.zip_bundle import _validate_member_path, safe_extract_zip_bundle
 
 
 def _zip_directory(source_dir: Path, prefix: str = "") -> bytes:
@@ -114,3 +114,11 @@ def test_safe_extract_zip_bundle_requires_metadata_or_audio(tmp_path: Path) -> N
 
     with pytest.raises(ValueError, match="must contain"):
         safe_extract_zip_bundle(buf, tmp_path / "out")
+
+
+@pytest.mark.parametrize("empty_member", [".", "./", "./."])
+def test_validate_member_path_rejects_dot_only_paths_with_value_error(
+    tmp_path: Path, empty_member: str
+) -> None:
+    with pytest.raises(ValueError, match="Empty ZIP entry path"):
+        _validate_member_path(empty_member, tmp_path)
