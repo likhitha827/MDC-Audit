@@ -205,6 +205,40 @@ def test_run_quiet_suppresses_stdout_with_output(monkeypatch, tmp_path):
     assert out_file.read_text(encoding="utf-8") == "# Report\n"
 
 
+def test_run_output_writes_file_without_dumping_report_to_stdout(monkeypatch, tmp_path):
+    metadata = tmp_path / "validated.tsv"
+    metadata.write_text("path\tsentence\n", encoding="utf-8")
+    out_file = tmp_path / "report.md"
+    _patch_auditor(monkeypatch)
+
+    result = runner.invoke(
+        cli.app, ["run", "--metadata", str(metadata), "--output", str(out_file)]
+    )
+    assert result.exit_code == 0
+    assert out_file.read_text(encoding="utf-8") == "# Report\n"
+    assert f"Report written to {out_file}" in result.stdout
+    assert "# Report" not in result.stdout
+
+
+def test_run_quarantine_out_without_output_still_prints_report(monkeypatch, tmp_path):
+    audio_dir = tmp_path / "clips"
+    audio_dir.mkdir()
+    quarantine_file = tmp_path / "quarantine.csv"
+    _patch_auditor(monkeypatch)
+    sys.modules["mdc_audit.auditor"].generate_quarantine_csv = lambda *_a, **_kw: (
+        "filename,reasons\nclip.wav,clipped\n"
+    )
+
+    result = runner.invoke(
+        cli.app,
+        ["run", "--audio-dir", str(audio_dir), "--quarantine-out", str(quarantine_file)],
+    )
+    assert result.exit_code == 0, result.output
+    assert "# Report" in result.stdout
+    assert f"Quarantine list written to {quarantine_file}" in result.stdout
+    assert quarantine_file.read_text(encoding="utf-8") == "filename,reasons\nclip.wav,clipped\n"
+
+
 @pytest.fixture
 def dataset(tmp_path):
     clips = tmp_path / "clips"
