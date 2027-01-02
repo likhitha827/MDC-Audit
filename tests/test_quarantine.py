@@ -83,16 +83,16 @@ def test_collect_quarantine_clips_and_csv_reasons():
 
     entries = collect_quarantine_clips(audio)
     assert entries == [
-        {"filename": "bad.wav", "reasons": ["clipped", "high_silence", "low_snr"]},
-        {"filename": "broken.wav", "reasons": ["unreadable"]},
+        {"filename": "bad.wav", "path": "bad.wav", "reasons": ["clipped", "high_silence", "low_snr"]},
+        {"filename": "broken.wav", "path": "broken.wav", "reasons": ["unreadable"]},
     ]
 
     csv_text = generate_quarantine_csv(audio)
     rows = list(csv.reader(io.StringIO(csv_text)))
     assert rows == [
-        ["filename", "reasons"],
-        ["bad.wav", "clipped;high_silence;low_snr"],
-        ["broken.wav", "unreadable"],
+        ["filename", "reasons", "path"],
+        ["bad.wav", "clipped;high_silence;low_snr", "bad.wav"],
+        ["broken.wav", "unreadable", "broken.wav"],
     ]
 
 
@@ -136,8 +136,8 @@ def test_audit_audio_directory_and_cli_quarantine_out(tmp_path):
     assert cli_res.exit_code == 0, cli_res.output
     assert cli_res.stdout == ""
     written = list(csv.reader(quarantine_path.open(encoding="utf-8")))
-    assert written[0] == ["filename", "reasons"]
-    written_map = {row[0]: row[1].split(";") for row in written[1:]}
+    assert written[0] == ["filename", "reasons", "path"]
+    written_map = {row[2]: row[1].split(";") for row in written[1:]}
     assert "clean.wav" not in written_map
     assert "clipped" in written_map["clipped.wav"]
     assert "high_silence" in written_map["silent.wav"]
@@ -167,3 +167,67 @@ def test_app_exposes_quarantine_csv_download():
     app_src = (Path(__file__).resolve().parent.parent / "app.py").read_text(encoding="utf-8")
     assert "generate_quarantine_csv" in app_src
     assert "Download Quarantine CSV" in app_src
+
+
+def test_quarantine_keeps_duplicate_basenames_separate_by_relative_path(tmp_path):
+    sr = 16000
+    t = np.linspace(0, 1.0, sr, endpoint=False)
+    clipped = np.clip(1.5 * np.sin(2 * np.pi * 440 * t), -1.0, 1.0)
+    silent = np.zeros(sr, dtype=np.float32)
+    silent[:400] = 0.1 * np.sin(2 * np.pi * 440 * t[:400])
+
+    (tmp_path / "speaker_a").mkdir()
+    (tmp_path / "speaker_b").mkdir()
+    sf.write(tmp_path / "speaker_a" / "clip.wav", clipped, sr)
+    sf.write(tmp_path / "speaker_b" / "clip.wav", silent, sr)
+
+    result = audit_audio_directory(tmp_path)
+    entries = collect_quarantine_clips(result)
+    by_path = {entry["path"]: entry for entry in entries}
+
+    assert set(by_path) == {"speaker_a/clip.wav", "speaker_b/clip.wav"}
+    assert by_path["speaker_a/clip.wav"]["filename"] == "clip.wav"
+    assert "clipped" in by_path["speaker_a/clip.wav"]["reasons"]
+    assert "high_silence" not in by_path["speaker_a/clip.wav"]["reasons"]
+    assert by_path["speaker_b/clip.wav"]["filename"] == "clip.wav"
+    assert "high_silence" in by_path["speaker_b/clip.wav"]["reasons"]
+    assert "clipped" not in by_path["speaker_b/clip.wav"]["reasons"]
+
+    rows = list(csv.reader(io.StringIO(generate_quarantine_csv(result))))
+    assert rows[0] == ["filename", "reasons", "path"]
+    assert {row[2] for row in rows[1:]} == {"speaker_a/clip.wav", "speaker_b/clip.wav"}
+
+
+def test_collect_quarantine_clips_respects_snr_threshold_override():
+    audio = AudioAuditResult(
+        files_scanned=1,
+        total_duration_sec=1.0,
+        avg_duration_sec=1.0,
+        sample_rates={16000: 1},
+        clipped_files=0,
+        high_silence_files=0,
+        noisy_files=1,
+        file_metrics=[
+            AudioFileMetrics(
+                filename="mid_snr.wav",
+                relative_path="mid_snr.wav",
+                duration_sec=1.0,
+                sample_rate=16000,
+                channels=1,
+                rms_db=-20.0,
+                peak_amplitude=0.4,
+                is_clipped=False,
+                silence_ratio=0.1,
+                dc_offset=0.0,
+                zero_crossing_rate=0.05,
+                snr_db=12.0,
+                snr_flag="noisy",
+            )
+        ],
+    )
+
+    assert collect_quarantine_clips(audio, snr_threshold_db=20.0) == [
+        {"filename": "mid_snr.wav", "path": "mid_snr.wav", "reasons": ["low_snr"]}
+    ]
+    assert collect_quarantine_clips(audio, snr_threshold_db=10.0) == []
+    assert collect_quarantine_clips(audio, snr_threshold_db=None) == []
