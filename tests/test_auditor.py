@@ -2161,3 +2161,46 @@ def test_check_split_demographic_coverage_gaps_and_reports() -> None:
     html_report = generate_html_report("Coverage Test", meta=meta)
     assert "<h3>Split Demographic Coverage</h3>" in html_report
     assert "Missing Demographic Values" in html_report
+
+
+def test_split_checks_handle_duplicate_index_with_missing_values() -> None:
+    train_df = pd.DataFrame(
+        {
+            "split": ["train", "train", "train"],
+            "client_id": ["s1", None, "s2"],
+            "sentence": ["hello world", "only train", None],
+            "gender": ["female_feminine", "male_masculine", None],
+            "accent": ["us", "indian", "us"],
+        }
+    )
+    test_df = pd.DataFrame(
+        {
+            "split": ["test", "test", "test"],
+            "client_id": [None, "s1", "s3"],
+            "sentence": [None, "Hello, world!", "only test"],
+            "gender": [None, "male_masculine", "male_masculine"],
+            "accent": ["us", None, "us"],
+        }
+    )
+    # pd.concat defaults to ignore_index=False, leaving duplicate index labels [0, 1, 2, 0, 1, 2].
+    combined = pd.concat([train_df, test_df])
+
+    cov = check_split_demographic_coverage(combined, min_clips_per_slice=2)
+    assert cov.splits_checked == ["train", "test"]
+    assert cov.missing_by_split == {"test": {"gender": ["female_feminine"], "accent": ["indian"]}}
+
+    spk = check_speaker_leakage(combined)
+    assert spk.overlapping_speakers == ["s1"]
+    assert spk.total_affected_clips == 2
+
+    sent = check_sentence_leakage(combined)
+    assert sent.overlapping_sentence_count == 1
+    assert sent.sample_leaked_sentences == ["hello world"]
+
+    meta = audit_metadata(combined)
+    assert meta.demographic_coverage is not None
+    assert meta.demographic_coverage.missing_by_split == cov.missing_by_split
+    assert meta.speaker_leakage is not None
+    assert meta.speaker_leakage.overlapping_speakers == ["s1"]
+    assert meta.sentence_leakage is not None
+    assert meta.sentence_leakage.overlapping_sentence_count == 1
